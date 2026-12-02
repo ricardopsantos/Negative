@@ -38,6 +38,7 @@ Negative runs as one container. A full Immich install has four (server, machine 
 ```sh
 git clone https://github.com/ricardopsantos/Negative.git && cd Negative
 cp .env.example .env        # set PHOTOS_LIBRARY to your photo folder
+mkdir -p data               # the container writes here as user 1000; if you are not user 1000: sudo chown 1000:1000 data
 docker compose up -d       # pulls the ready-built image; add --build to build it here
 ```
 

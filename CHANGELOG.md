@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+A fix for the first start on Linux.
+
+### Fixed
+- The quick start creates the `data` folder first. Without it, Docker on Linux creates it owned by root, and the container (user 1000) cannot write thumbnails or the database there.
+
 ## 0.3.0
 
 Hidden is now locked until you choose a PIN, and the server code is easier to work on.

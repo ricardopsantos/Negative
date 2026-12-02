@@ -39,7 +39,7 @@ import yaml
 import places
 import thumbhash
 
-VERSION = "0.3.0"  # Negative's own version (CHANGELOG.md); hand-maintained, bumped for each public release
+VERSION = "0.3.1"  # Negative's own version (CHANGELOG.md); hand-maintained, bumped for each public release
 IMMICH_VERSION = (3, 3, 6)  # the API we mimic (docs/immich-openapi-v3.3.6.json)
 NS = uuid.UUID("6f1d7a52-0c7e-4b8e-9f1a-5e0b1c2d3e4f")
 IMAGE_EXT = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".heic", ".heif", ".avif", ".webp", ".gif", ".tif", ".tiff", ".bmp"}
