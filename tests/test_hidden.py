@@ -1,4 +1,4 @@
-"""Hidden photos: out of every list, behind a PIN (default 12341234), durable in hidden.json."""
+"""Hidden photos: out of every list, behind a PIN the user sets (no default, PH131), durable in hidden.json."""
 import json
 
 from conftest import album_assets
@@ -9,7 +9,7 @@ def count(client, auth, q=""):
     return sum(x["count"] for x in client.get("/api/timeline/buckets?" + q, headers=auth).get_json())
 
 
-def test_hidden_leaves_everything_and_needs_the_default_pin(client, auth, lib, tmp_path):
+def test_hidden_leaves_everything_and_needs_the_pin(client, auth, lib, tmp_path):
     a = picked(client, auth, lib)[0]
     alb = client.get("/api/albums", headers=auth).get_json()[0]
     client.post("/ui/favorite", json={"id": a["id"], "favorite": True}, headers=auth)
@@ -33,16 +33,17 @@ def test_hidden_leaves_everything_and_needs_the_default_pin(client, auth, lib, t
 
 
 def test_pin_change_reset_and_lockout(client, auth):
-    assert client.get("/api/auth/status", headers=auth).get_json()["pinIsDefault"] is True
+    assert client.get("/api/auth/status", headers=auth).get_json()["pinCode"] is True
     assert client.put("/api/auth/pin-code", json={"pinCode": "12341234", "newPinCode": "12"}, headers=auth).status_code == 400
     assert client.put("/api/auth/pin-code", json={"pinCode": "99999999", "newPinCode": "4321"}, headers=auth).status_code == 400
     assert client.put("/api/auth/pin-code", json={"pinCode": "12341234", "newPinCode": "4321"}, headers=auth).status_code == 204
     s = client.get("/api/auth/status", headers=auth).get_json()
-    assert s["pinCode"] is True and s["pinIsDefault"] is False
-    assert client.post("/api/auth/session/unlock", json={"pinCode": "12341234"}, headers=auth).status_code == 400  # old default is dead
+    assert s["pinCode"] is True
+    assert client.post("/api/auth/session/unlock", json={"pinCode": "12341234"}, headers=auth).status_code == 400  # the old PIN is dead
     assert client.post("/api/auth/session/unlock", json={"pinCode": "4321"}, headers=auth).status_code == 204
-    assert client.delete("/api/auth/pin-code", json={"password": "s3cret"}, headers=auth).status_code == 204  # password resets it
-    assert client.get("/api/auth/status", headers=auth).get_json()["pinIsDefault"] is True
+    assert client.delete("/api/auth/pin-code", json={"password": "s3cret"}, headers=auth).status_code == 204  # password removes it
+    assert client.get("/api/auth/status", headers=auth).get_json()["pinCode"] is False
+    assert client.post("/api/auth/pin-code", json={"pinCode": "12341234"}, headers=auth).status_code == 204
     codes = [client.post("/api/auth/session/unlock", json={"pinCode": "1"}, headers=auth).status_code for _ in range(7)]
     assert codes[-1] == 429
     assert client.post("/api/auth/session/unlock", json={"pinCode": "12341234"}, headers=auth).status_code == 429
@@ -101,3 +102,17 @@ def test_failed_attempts_are_logged_for_fail2ban(client, tmp_path):
     assert "photos-auth FAIL ip=" in log and "what=login" in log and "what=qr" in log
     import re
     assert re.search(r"photos-auth FAIL ip=(\S+) what=", log).group(1) == "127.0.0.1"
+
+
+def test_ph131_no_default_pin(client):
+    """Without a PIN nothing opens, no attempt is spent, and the first one can be set (page: password; app: POST)."""
+    r = client.post("/api/auth/login", json={"email": "owner@example.com", "password": "s3cret"})
+    h = {"Authorization": "Bearer " + r.get_json()["accessToken"]}
+    assert client.get("/api/auth/status", headers=h).get_json()["pinCode"] is False
+    for _ in range(8):  # more than the limiter allows: none of them counts
+        r = client.post("/api/auth/session/unlock", json={"pinCode": "12341234"}, headers=h)
+        assert r.status_code == 400 and "No PIN" in r.get_json()["message"]
+    assert client.get("/api/timeline/buckets?hidden=true", headers=h).status_code == 403
+    assert client.put("/api/auth/pin-code", json={"pinCode": "12341234", "newPinCode": "4321"}, headers=h).status_code == 400
+    assert client.put("/api/auth/pin-code", json={"password": "s3cret", "newPinCode": "4321"}, headers=h).status_code == 204
+    assert client.post("/api/auth/session/unlock", json={"pinCode": "4321"}, headers=h).status_code == 204

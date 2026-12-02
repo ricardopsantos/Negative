@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Hidden is now locked until you choose a PIN, and the server code is easier to work on.
+
+### Changed
+- There is no default Hidden PIN any more. Until you set one, Hidden and the upload album stay locked. The web page asks for your account password and a new PIN, and the Immich app offers to create one. If you never changed the old default, set a PIN on your next visit. Your hidden photos are unchanged.
+
+### Internal
+- The HTTP routes moved from `server.py` into `routes/`, one Flask blueprint per area. Nothing behaves differently.
+
 ## 0.2.0
 
 Faster to browse, with a few things borrowed from other photo apps, and many fixes from four reviews.

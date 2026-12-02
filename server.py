@@ -2,12 +2,12 @@
 
 Folders are never written to. A picked folder is an album; metadata and thumbnails live in DATA_DIR.
 """
+import sys
 import hashlib
 import hmac
 import io
 import ipaddress
 import json
-import math
 import mimetypes
 import shutil
 import os
@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from werkzeug.exceptions import HTTPException
-from flask import Flask, Response, abort, g, has_request_context, jsonify, request, send_file, stream_with_context
+from flask import Flask, abort, g, has_request_context, jsonify, request, send_file
 
 try:  # HEIC support is optional at import time so tests run without the wheel
     import pillow_heif
@@ -33,14 +33,13 @@ from PIL import ExifTags, Image, ImageOps
 
 import numpy as np
 
-import convert
 import clip as clipmod
 import faces
 import yaml
 import places
 import thumbhash
 
-VERSION = "0.2.0"  # Negative's own version (CHANGELOG.md); hand-maintained, bumped for each public release
+VERSION = "0.3.0"  # Negative's own version (CHANGELOG.md); hand-maintained, bumped for each public release
 IMMICH_VERSION = (3, 3, 6)  # the API we mimic (docs/immich-openapi-v3.3.6.json)
 NS = uuid.UUID("6f1d7a52-0c7e-4b8e-9f1a-5e0b1c2d3e4f")
 IMAGE_EXT = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".heic", ".heif", ".avif", ".webp", ".gif", ".tif", ".tiff", ".bmp"}
@@ -410,66 +409,7 @@ def err(msg, code, name="Error"):
     return jsonify(message=msg, error=name, statusCode=code), code
 
 
-@app.post("/api/auth/admin-sign-up")
-def sign_up():
-    """First run only: create the one user. Once an account exists (or PHOTOS_PASSWORD is set) this is refused."""
-    if cfg("PHOTOS_PASSWORD"):
-        return err("The user is configured by the server", 400, "Bad Request")
-    b = request.get_json(silent=True) or {}
-    mail, pw = str(b.get("email", "")).strip(), str(b.get("password", ""))
-    if "@" not in mail or len(mail) > 200:
-        return err("Enter a valid email", 400, "Bad Request")
-    if len(pw) < 8:
-        return err("Password must be at least 8 characters", 400, "Bad Request")
-    pin = str(b.get("pinCode") or "")
-    if pin and not valid_pin(pin):
-        return err("The PIN must be 4 to 12 digits", 400, "Bad Request")
-    salt = secrets.token_bytes(16)
-    cur = db().execute("INSERT INTO account SELECT 1,?,?,? WHERE NOT EXISTS(SELECT 1 FROM account)",
-                       (mail, salt, _scrypt(pw, salt)))  # atomic: two racing sign-ups cannot both win
-    db().commit()
-    if cur.rowcount != 1:
-        return err("A user already exists", 400, "Bad Request")
-    if pin:
-        set_pin(pin)
-    return jsonify(id=user_id(), email=mail, name=user_name(), isAdmin=True), 201
-
-
-@app.post("/api/auth/login")
-def login():
-    if account_email() is None:
-        return err("No user exists yet: create one first", 503, "Service Unavailable")  # fail closed
-    ip, now = client_ip(), time.time()
-    if not _limited(_fails, ip, now):
-        return err("Too many failed logins", 429, "Too Many Requests")
-    b = request.get_json(silent=True) or {}
-    if not check_password(str(b.get("email", "")), str(b.get("password", ""))):
-        authlog("login")
-        return err("Incorrect email or password", 401, "Unauthorized")
-    _release(_fails, ip, now)
-    return login_response(new_token())
-
-
-@app.post("/api/auth/logout")
-def logout():
-    t = _token_from_request()
-    _unlocked.pop(_tok_hash(), None)
-    db().execute("DELETE FROM tokens WHERE hash=?", (hashlib.sha256(t.encode()).hexdigest(),))
-    db().execute("DELETE FROM sessions WHERE hash=?", (hashlib.sha256(t.encode()).hexdigest(),))
-    db().commit()
-    resp = jsonify(successful=True, redirectUri="/auth/login")
-    resp.delete_cookie(COOKIE)
-    resp.delete_cookie("immich_access_token")
-    return resp
-
-
-@app.post("/api/auth/validateToken")
-def validate():
-    return jsonify(authStatus=True)
-
-
 # ---- PIN for the Hidden album (Immich's /auth/pin-code + /auth/session/lock|unlock shapes) ----
-DEFAULT_PIN = "12341234"  # used until the user sets one
 UNLOCK_SECS = 900  # an unlocked session locks again after 15 idle minutes
 _unlocked: dict = {}  # token hash -> expiry
 _pin_fails: dict = {}
@@ -497,14 +437,14 @@ def is_hidden(path):
                         (path, path)).fetchone() is not None
 
 
-def pin_is_default():
-    return db().execute("SELECT 1 FROM settings WHERE k='pin'").fetchone() is None
+def has_pin():
+    return db().execute("SELECT 1 FROM settings WHERE k='pin'").fetchone() is not None
 
 
 def check_pin(pin):
     row = db().execute("SELECT v FROM settings WHERE k='pin'").fetchone()
     if row is None:
-        return hmac.compare_digest(pin.encode(), DEFAULT_PIN.encode())
+        return False  # PH131: no default PIN: Hidden stays shut until the user sets one
     return hmac.compare_digest(_scrypt(pin, row["v"][:16]), row["v"][16:])
 
 
@@ -520,7 +460,7 @@ def set_pin(pin):
 
 
 def _lock_others():
-    """PH112: a new PIN (or the default again) locks every other unlocked session at once. The PIN is changed because
+    """PH112: a new PIN (or removing it) locks every other unlocked session at once. The PIN is changed because
     someone else may know it, and an unlock slides with use (UNLOCK_SECS), so theirs would otherwise stay open for good.
     The session that changed it proved the PIN or the password just now and stays as it was."""
     mine = _tok_hash()
@@ -552,128 +492,7 @@ def _too_many(_):
     return err("Too many failed attempts, try again later", 429, "Too Many Requests")
 
 
-@app.post("/api/auth/session/unlock")
-def session_unlock():
-    if not _proven(request.get_json(silent=True) or {}):
-        return err("Wrong PIN code", 400, "Bad Request")
-    _unlocked[_tok_hash()] = time.time() + UNLOCK_SECS
-    return "", 204
-
-
-@app.post("/api/auth/session/lock")
-def session_lock():
-    _unlocked.pop(_tok_hash(), None)
-    return "", 204
-
-
-@app.post("/api/auth/pin-code")
-def pin_setup():
-    pin = (request.get_json(silent=True) or {}).get("pinCode")
-    if not pin_is_default():
-        return err("A PIN is already set", 400, "Bad Request")
-    if not valid_pin(pin):
-        return err("The PIN must be 4 to 12 digits", 400, "Bad Request")
-    set_pin(pin)
-    return "", 204
-
-
-@app.put("/api/auth/pin-code")
-def pin_change():
-    b = request.get_json(silent=True) or {}
-    if not valid_pin(b.get("newPinCode")):
-        return err("The new PIN must be 4 to 12 digits", 400, "Bad Request")
-    if not _proven(b):
-        return err("Wrong PIN or password", 400, "Bad Request")
-    set_pin(b["newPinCode"])
-    return "", 204
-
-
-@app.delete("/api/auth/pin-code")
-def pin_reset():
-    """Back to the default PIN."""
-    if not _proven(request.get_json(silent=True) or {}):
-        return err("Wrong PIN or password", 400, "Bad Request")
-    db().execute("DELETE FROM settings WHERE k='pin'")
-    db().commit()
-    _lock_others()
-    return "", 204
-
-
-@app.get("/api/auth/status")
-def auth_status():
-    el = unlocked(slide=False)
-    left = max(0, int(_unlocked.get(_tok_hash(), 0) - time.time())) if el else 0
-    return jsonify(password=True, pinCode=not pin_is_default(), isElevated=el, pinIsDefault=pin_is_default(),
-                   secondsLeft=left)  # PH78: the header's lock indicator shows the minutes left
-
-
-@app.post("/ui/hide")
-def ui_hide():
-    b = request.get_json(silent=True) or {}
-    if not isinstance(b.get("hidden", False), bool):  # PH126: "false" as text hid the photo
-        return err("hidden must be true or false", 400, "Bad Request")
-    set_hidden(_asset(b.get("id", "")), bool(b.get("hidden")))  # un-hiding needs the album unlocked (see _asset)
-    return jsonify(ok=True)
-
-
 # ---- server / handshake ----
-@app.get("/healthz")
-def healthz():
-    return "ok"
-
-
-@app.get("/.well-known/immich")
-def well_known():
-    return jsonify(api={"endpoint": "/api"})
-
-
-@app.get("/api/server/ping")
-def ping():
-    return jsonify(res="pong")
-
-
-@app.get("/api/server/version")
-def version():
-    a, b, c = IMMICH_VERSION
-    return jsonify(major=a, minor=b, patch=c, prerelease=0)
-
-
-@app.get("/api/server/about")
-def about():
-    return jsonify(version="v%d.%d.%d" % IMMICH_VERSION, versionUrl="", licensed=False)
-
-
-@app.get("/api/server/features")
-def features():
-    # what the server really does: the phone hides People, context search and place names when these are false
-    on = dict(map=True, trash=False, search=True, passwordLogin=True, reverseGeocoding=True,
-              smartSearch=clipmod.available() and cfg("PHOTOS_CLIP", "1") != "0",
-              facialRecognition=faces.available() and cfg("PHOTOS_FACES", "1") != "0")
-    keys = "configFile duplicateDetection email importFaces oauth oauthAutoLaunch ocr realtimeTranscoding sidecar".split()
-    return jsonify({**{k: False for k in keys}, **on})
-
-
-@app.get("/api/server/config")
-def server_config():
-    return jsonify(externalDomain="", isInitialized=account_email() is not None, isOnboarded=True, loginPageMessage="",
-                   maintenanceMode=False, mapDarkStyleUrl="", mapLightStyleUrl="", minFaces=3,
-                   oauthButtonText="", publicUsers=False, trashDays=30, userDeleteDelay=7)
-
-
-@app.get("/api/server/media-types")
-def media_types():
-    return jsonify(image=sorted(IMAGE_EXT), video=sorted(VIDEO_EXT), sidecar=[".xmp"])
-
-
-@app.get("/api/server/version-check")
-def version_check():
-    return jsonify(checkedAt=None, releaseVersion="v%d.%d.%d" % IMMICH_VERSION)
-
-
-@app.get("/api/public/config")
-def public_config():
-    return jsonify(oauth=dict(enabled=False, buttonText="", autoLaunch=False), passwordLogin=dict(enabled=True),
-                   server=dict(loginPageMessage="", publicUsers=False, externalDomain=""), theme=dict(customCss=""))
 
 
 def _cluster_group():
@@ -689,16 +508,6 @@ def _user():
                 profileChangedAt="2026-11-06T00:00:00.000Z", deletedAt=None, clusterGroupId=_cluster_group(), license=None,
                 oauthId="", profileImagePath="", quotaSizeInBytes=None, quotaUsageInBytes=0,
                 shouldChangePassword=False, status="active", storageLabel=None)
-
-
-@app.get("/api/users/me")
-def me():
-    return jsonify(_user())
-
-
-@app.get("/api/users")
-def users():
-    return jsonify([_user()])
 
 
 # ---- favorites: a JSON file {sha256: {path, name, size}}; never a copy of an image ----
@@ -1588,28 +1397,6 @@ def inside_root(p: Path) -> bool:
         return False
 
 
-@app.post("/ui/folders")
-def add_folder():
-    """Pick a folder: it becomes an album. Own endpoint (the Immich app has no folder picker)."""
-    raw = (request.get_json(silent=True) or {}).get("path", "")
-    if not isinstance(raw, str) or not raw or "\0" in raw:  # PH109: a number or null was a 500; PH110: so was a NUL
-        return err("Not a folder inside the library root", 400, "Bad Request")
-    path = Path(raw).resolve()
-    if not path.is_dir() or not inside_root(path):
-        return err("Not a folder inside the library root", 400, "Bad Request")
-    with _albums_lock:
-        apply_albums()
-        try:
-            up, ents = read_albums()
-        except (OSError, ValueError, yaml.YAMLError) as e:
-            return err(f"albums.yml cannot be read, fix it first: {e}", 409, "Conflict")
-        if all(album_path(p) != path for p, _ in ents):
-            ents.append((str(path.relative_to(browse_root())) if path != browse_root() else ".", None))
-            write_albums(up, ents)
-        apply_albums(force=True)
-    return jsonify(id=aid(str(path)), path=str(path), scanning=not app.config.get("TESTING")), 202
-
-
 UPLOAD_MAX_BYTES = int(cfg("PHOTOS_UPLOAD_MAX_MB", "4096")) * 1024 * 1024
 _upload_lock = threading.Lock()
 _uploading: set = set()  # checksums of uploads being saved right now
@@ -1651,15 +1438,6 @@ def _real_media(path: Path, video: bool) -> bool:
         return any(x.get("codec_type") == "video" for x in json.loads(out.stdout or b"{}").get("streams", []))
     except ValueError:
         return False
-
-
-@app.post("/ui/upload")
-def ui_upload():
-    """PH58: one photo or video per request, the raw file as the body (?name=, ?mtime= in ms)."""
-    n = request.content_length
-    if n is None or n <= 0:
-        return err("Empty upload", 400, "Bad Request")
-    return _save_upload(request.args.get("name", ""), request.stream, n, request.args.get("mtime", ""))
 
 
 def _save_upload(raw_name, stream, n, mtime=""):
@@ -1745,40 +1523,6 @@ def _save_upload(raw_name, stream, n, mtime=""):
     return jsonify(status="saved", name=target.name, folder=str(dest.relative_to(browse_root())), album=f["id"] if f else None), 201
 
 
-@app.post("/ui/share")
-def ui_share():
-    """PH87: the PWA share target (Android's share sheet -> Photos): multipart files saved like uploads, then back to
-    the app with a summary. Its own auth check (a redirect, not JSON: this is a page navigation); the cookie is
-    SameSite=Strict, so a cross-site form cannot post here with it."""
-    if not authed():
-        return Response(status=303, headers={"Location": "/#/all"})
-    saved = dup = bad = 0
-    for f in request.files.getlist("photos"):
-        r = _save_upload(f.filename or "", f.stream, None)
-        resp = r[0] if isinstance(r, tuple) else r
-        st = (resp.get_json(silent=True) or {}).get("status")
-        saved, dup, bad = saved + (st == "saved"), dup + (st == "duplicate"), bad + (st not in ("saved", "duplicate"))
-    return Response(status=303, headers={"Location": f"/#/shared/{saved}/{dup}/{bad}"})
-
-
-@app.post("/ui/rescan")
-def rescan():
-    rescan_all()
-    return jsonify(ok=True), 202
-
-
-@app.get("/ui/scan")
-def scan_status():
-    return jsonify([dict(id=k, name=v["name"], done=v["done"]) for k, v in list(_jobs.items())])
-
-
-@app.get("/ui/scan/info")
-def scan_info():
-    """PH81: when the library was last fully scanned, and whether it is watched live."""
-    return jsonify(lastScan=iso(_last_scan["at"]) if _last_scan["at"] else None, ago=int(time.time() - _last_scan["at"]) if _last_scan["at"] else None,
-                   watching=_watch_state(), running=len(_jobs))
-
-
 def under(root: str):
     """SQL range for "every path inside root, any depth": uses the unique index on path ('0' is the char after '/')."""
     return "(path >= ? AND path < ?)", [root.rstrip("/") + "/", root.rstrip("/") + "0"]
@@ -1816,14 +1560,6 @@ def album_dto(f, up=_NO_UP, covers=None):
                 lastModifiedAssetTimestamp=s["b"], order="desc",
                 isUploadFolder=up is not None and Path(f["path"]) == up,  # PH60: the one album the web app accepts drops on
                 relPath=_rel(Path(f["path"])) if cfg("PHOTOS_BROWSE_ROOT") and inside_root(Path(f["path"])) else f["path"])
-
-
-@app.get("/api/albums")
-def albums():
-    if request.args.get("shared") == "true":
-        return jsonify([])
-    up, covers = upload_dir(), album_covers()
-    return jsonify([album_dto(f, up, covers) for f in ordered_folders()])
 
 
 def rot_of(asset_id) -> int:
@@ -1947,18 +1683,6 @@ def asset_dto(a, favs=None, ctx=None):
                 originalMimeType=mimetypes.guess_type(a["name"])[0], libraryId=None)
 
 
-@app.get("/api/albums/<album_id>")
-def album(album_id):
-    f = folder_by_id(album_id)
-    return jsonify(album_dto(f, upload_dir())) if f else err("Not found", 404, "Not Found")
-
-
-@app.get("/api/albums/statistics")
-def album_stats():
-    n = db().execute("SELECT COUNT(*) FROM folders").fetchone()[0]
-    return jsonify(owned=n, shared=0, notShared=n)
-
-
 # ---- timeline ----
 FORMATS = {"heic": (".heic", ".heif"), "jpg": (".jpg", ".jpeg", ".jpe", ".jfif"), "png": (".png",), "gif": (".gif",),
            "webp": (".webp",), "bmp": (".bmp",), "tiff": (".tif", ".tiff"), "avif": (".avif",),
@@ -2066,27 +1790,6 @@ def _sort_of(args):
     return s_ if s_ in SORTS else "capture"
 
 
-@app.get("/api/timeline/buckets")
-def buckets():
-    sql, par = _bucket_rows(request.args)
-    sort, d = _sort_of(request.args), "ASC" if request.args.get("order") == "asc" else "DESC"
-    if sort == "match":
-        n = len([i for i in smart_ids(request.args["search"]) if i in _ids_of(sql, par)])
-        return jsonify([dict(timeBucket=f"match:{i}", count=min(PAGE, n - i * PAGE), label="Best matches") for i in range((n + PAGE - 1) // PAGE)])
-    if sort in GROUP_EXPR:
-        out = []
-        for r in db().execute(sql.replace("SELECT *", f"SELECT {GROUP_EXPR[sort]} gk, COUNT(*) n", 1) + f" GROUP BY gk ORDER BY {_group_order(sort, d)}", par):
-            for i in range((r["n"] + PAGE - 1) // PAGE):  # a big group is cut into pages of PAGE
-                out.append(dict(timeBucket=f"grp:{r['gk']}:{i}", count=min(PAGE, r["n"] - i * PAGE), label=group_label(sort, r["gk"])))
-        return jsonify(out)
-    m = MONTH_EXPR.get(sort, MONTH_EXPR["capture"])
-    # PH118: "ratio" (an extra field; Immich clients ignore it) is the sum of the month's width/height, so the web app
-    # can reserve a not-yet-loaded month's justified height
-    rows = db().execute(sql.replace("SELECT *", f"SELECT {m} m, COUNT(*) n, SUM(CASE WHEN w > 0 AND h > 0 THEN MIN(3.0, MAX(0.4, CASE WHEN id IN (SELECT id FROM rotations WHERE deg IN (90, 270)) THEN h * 1.0 / w ELSE w * 1.0 / h END)) ELSE 1 END) rs", 1)
-                        + f" GROUP BY m ORDER BY m {d}", par).fetchall()
-    return jsonify([dict(timeBucket=(r["m"] or "1970-01") + "-01T00:00:00.000Z", count=r["n"], ratio=round(r["rs"] or 0, 2)) for r in rows])
-
-
 def _group_order(sort, d):
     if sort == "size":
         return f"CAST(gk AS INTEGER) {d}"
@@ -2095,55 +1798,6 @@ def _group_order(sort, d):
 
 def _ids_of(sql, par):
     return {r[0] for r in db().execute(sql.replace("SELECT *", "SELECT id", 1), par)}
-
-
-@app.get("/api/timeline/bucket")
-def bucket():
-    tb = request.args.get("timeBucket") or ""
-    sql, par = _bucket_rows(request.args)
-    sort = _sort_of(request.args)
-    if tb.startswith(("page:", "match:", "grp:")):
-        try:
-            page = max(0, int(tb.rpartition(":")[2]))
-        except ValueError:
-            abort(400)
-        if tb.startswith("match:"):
-            rank = smart_ids(request.args.get("search", ""))
-            shown = _ids_of(sql, par)
-            part = [i for i in rank if i in shown][page * PAGE:(page + 1) * PAGE]
-            got = {r["id"]: r for r in db().execute(f"SELECT * FROM assets WHERE id IN ({','.join('?' * len(part))})", part)} if part else {}
-            rows = [got[i] for i in part if i in got]
-        elif tb.startswith("grp:") and sort in GROUP_EXPR:
-            gk = tb[4:].rpartition(":")[0]
-            rows = db().execute(sql + f" AND {GROUP_EXPR[sort]}=? ORDER BY {_order(request.args)} LIMIT {PAGE} OFFSET {page * PAGE}", par + [gk]).fetchall()
-        else:
-            rows = db().execute(sql + f" ORDER BY {_order(request.args)} LIMIT {PAGE} OFFSET {page * PAGE}", par).fetchall()
-    else:
-        m = MONTH_EXPR.get(sort, MONTH_EXPR["capture"])
-        args = {**request.args, "sort": sort if sort in MONTH_EXPR else "capture"}
-        rows = db().execute(sql + f" AND {m}=? ORDER BY {_order(args)}", par + [tb[:7]]).fetchall()
-    col = lambda f: [f(a) for a in rows]
-    favs = fav_paths()
-    rots, lives = {}, {}
-    ids = [a["id"] for a in rows]
-    for k in range(0, len(ids), 500):  # PH66: only this month's rows, not the whole tables per month
-        part, q = ids[k:k + 500], ",".join("?" * len(ids[k:k + 500]))
-        rots.update({r["id"]: r["deg"] for r in db().execute(f"SELECT id, deg FROM rotations WHERE id IN ({q})", part)})
-        lives.update({r["still_id"]: r["video_id"] for r in db().execute(f"SELECT still_id, video_id FROM live WHERE still_id IN ({q})", part)})
-    hashes = _thumbhashes(db(), [_th_key(a, rots.get(a["id"], 0)) for a in rows])
-    turned = {i for i, d in rots.items() if d in (90, 270)}
-    ratio = lambda a: (a["h"] / a["w"] if a["id"] in turned else a["w"] / a["h"]) if a["h"] and a["w"] else 1
-    return jsonify(
-        id=col(lambda a: a["id"]), ownerId=[_uid()] * len(rows), isImage=col(lambda a: a["kind"] == "IMAGE"),
-        fileName=col(lambda a: a["name"]),  # PH86: the web app labels tiles for screen readers
-        isFavorite=col(lambda a: a["path"] in favs), isTrashed=col(lambda a: False), fileCreatedAt=col(lambda a: a["taken"]),
-        createdAt=col(lambda a: a["taken"]), localOffsetHours=col(lambda a: 0),
-        duration=col(_duration_ms),
-        ratio=col(lambda a: round(ratio(a), 4)), rotation=col(lambda a: rots.get(a["id"], 0)), thumbhash=col(lambda a: hashes.get(f"{cache_key(a)}-{rots.get(a['id'], 0)}")),
-        ver=col(thumb_ver),  # PH108: the web app puts it in thumbnail URLs, so an edited file gets a new tile at once
-        livePhotoVideoId=col(lambda a: lives.get(a["id"])), projectionType=col(lambda a: None),
-        visibility=col(lambda a: "locked" if request.args.get("hidden") == "true" or request.args.get("visibility") == "locked" else "timeline"), stack=col(lambda a: None), city=col(lambda a: None),
-        country=col(lambda a: None), latitude=col(lambda a: None), longitude=col(lambda a: None))
 
 
 # ---- assets (read-only) ----
@@ -2195,11 +1849,6 @@ def _file(a):
     if not os.path.isfile(a["path"]):
         abort(404)
     return a["path"]
-
-
-@app.get("/api/assets/<asset_id>")
-def asset(asset_id):
-    return jsonify(asset_dto(_asset(asset_id)))
 
 
 WEB_VCODECS, WEB_ACODECS, WEB_EXTS = {"h264", "vp8", "vp9", "av1"}, {"aac", "mp3", "opus", "vorbis"}, {".mp4", ".m4v", ".mov", ".webm"}
@@ -2294,54 +1943,6 @@ def _copy_within(a, secs):
     return out
 
 
-@app.get("/api/assets/<asset_id>/video/playback")
-def video_playback(asset_id):
-    """The phone app: HEVC and other natively playable videos as-is; others from the cached MP4. PH98: no request runs
-    the encode (up to 15 min, and the player sends several range requests): a copy not ready after PLAYBACK_WAIT
-    answers 503 + Retry-After while it is made; if ffmpeg fails, the original is sent as before."""
-    a = _asset(asset_id)
-    if a["kind"] == "VIDEO" and not web_playable(Path(_file(a)), a, NATIVE_VCODECS):
-        try:
-            if _pb_waiters.acquire(blocking=False):
-                try:
-                    copy = _copy_within(a, PLAYBACK_WAIT)
-                finally:
-                    _pb_waiters.release()
-            else:
-                copy = playback_copy(a, wait=False)
-        except (OSError, subprocess.SubprocessError):
-            return original(asset_id)
-        if copy:
-            return send_file(copy, mimetype="video/mp4", conditional=True)
-        if _tjobs.get(a["id"], {}).get("state") != "error":
-            body, code = err("This video is being converted for playback; try again in a minute", 503, "Service Unavailable")
-            body.headers["Retry-After"] = "15"
-            return body, code
-    return original(asset_id)
-
-
-@app.get("/ui/playback/<asset_id>")
-def ui_playback(asset_id):
-    """The web app plays the original first and comes here when its <video> fails. ?check=1 says whether the original
-    plays as-is; ?state=1 starts the MP4 copy and reports queued/running/ready/error; without either, the MP4 copy
-    (or 202 + state while it is made: no request ever waits for an encode)."""
-    a = _asset(asset_id)
-    src = Path(_file(a))
-    if request.args.get("check"):
-        return jsonify(native=a["kind"] != "VIDEO" or web_playable(src, a, NATIVE_VCODECS),
-                       web=a["kind"] != "VIDEO" or web_playable(src, a))
-    try:
-        copy = playback_copy(a, wait=False)
-    except (OSError, subprocess.SubprocessError):
-        copy = None
-    if copy and request.args.get("state"):
-        return jsonify(state="ready")
-    if copy:
-        return send_file(copy, mimetype="video/mp4", conditional=True)
-    job = _tjobs.get(a["id"], {"state": "queued"})
-    return jsonify(job), 500 if job["state"] == "error" else 202
-
-
 @app.get("/api/assets/<asset_id>/original")
 def original(asset_id):
     a = _asset(asset_id)
@@ -2399,26 +2000,6 @@ def open_small(path, size):
     except Exception:
         pass
     return im
-
-
-@app.get("/api/assets/<asset_id>/thumbnail")
-def thumbnail(asset_id):
-    a = _asset(asset_id)
-    deg = rot_of(asset_id)
-    if request.args.get("size") == "full" and a["kind"] == "IMAGE":
-        return _full_size(a, deg)
-    size = 1440 if request.args.get("size") in ("preview", "fullsize") else 250
-    out = cached_thumb(a, size)
-    if out is None:
-        try:
-            out = make_thumb(a, size, deg, _file(a))
-        except BAD_IMAGE + (subprocess.SubprocessError,):
-            abort(404)  # unreadable or undecodable: the tile shows its placeholder
-    # PH108: a day in the browser only for a URL naming this version of the file (?v=<rotation>.<ver>, the timeline's);
-    # any other URL (album covers, explore cards, map) is checked again after 5 minutes (a 304 when unchanged), so a
-    # file edited in place no longer shows its old picture for a day
-    fresh = request.args.get("v", "").endswith("." + thumb_ver(a))
-    return send_file(out, mimetype="image/webp", max_age=86400 if fresh else 300)
 
 
 def thumb_ver(a):
@@ -2561,86 +2142,13 @@ def thumbs_pass(limit=50, pause=0.05, size=250):
         c.close()
 
 
-@app.put("/api/assets")
-def update_assets():
-    """The app may mark favorites; every other change is refused."""
-    b = request.get_json(silent=True) or {}
-    keys = set(b) - {"ids"}
-    if not keys or keys - {"isFavorite", "visibility"} or not b.get("ids") or b.get("visibility", "timeline") not in ("timeline", "locked"):
-        return refuse_write()
-    if not isinstance(b["ids"], list) or len(b["ids"]) > 1000:
-        return err("ids must be a list of up to 1000 asset ids", 400, "Bad Request")
-    targets = [_asset(i) for i in b["ids"]]  # every id is checked (404/403) before anything changes: no partial apply
-    if "isFavorite" in b:  # PH115: one write of favorites.json / hidden.json for the whole list
-        _mark("favorites.json", targets, bool(b["isFavorite"]))
-    if "visibility" in b:  # "locked" is Immich's Locked folder = our Hidden album
-        set_hidden_many(targets, b["visibility"] == "locked")
-    return "", 204
-
-
 @app.post("/api/assets")
 @app.delete("/api/assets")
 def refuse_write():  # PH6: no uploads, no batch deletes
     return err("This server is view-only: uploads and deletes are not supported", 403, "Forbidden")
 
 
-@app.post("/api/assets/bulk-upload-check")
-def bulk_check():
-    items = (request.get_json(silent=True) or {}).get("assets", [])
-    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):  # PH114
-        return err("assets must be a list of objects", 400, "Bad Request")
-    return jsonify(results=[dict(id=i.get("id"), action="reject", reason="duplicate") for i in items])
-
-
-@app.get("/api/assets/statistics")
-def asset_stats():
-    r = db().execute("SELECT SUM(kind='IMAGE') i, SUM(kind='VIDEO') v, COUNT(*) t FROM assets WHERE " + NOT_LIVE_VIDEO).fetchone()
-    return jsonify(images=r["i"] or 0, videos=r["v"] or 0, total=r["t"] or 0)
-
-
 # ---- web-app helpers ----
-@app.post("/ui/favorite")
-def ui_favorite():
-    b = request.get_json(silent=True) or {}
-    if not isinstance(b.get("favorite", False), bool):  # PH126: "false" as text made it a favorite
-        return err("favorite must be true or false", 400, "Bad Request")
-    set_favorite(_asset(b.get("id", "")), bool(b.get("favorite")))
-    return jsonify(ok=True)
-
-
-@app.get("/ui/tree")
-def ui_tree():
-    """Sub-folders of a folder inside the library root, for the folder picker."""
-    raw = request.args.get("path") or str(browse_root())
-    if "\0" in raw:  # PH110: a NUL byte made resolve() raise: a 500
-        return err("Not a folder inside the library root", 400, "Bad Request")
-    p = Path(raw).resolve()
-    if not p.is_dir() or not inside_root(p):
-        return err("Not a folder inside the library root", 400, "Bad Request")
-    picked = {r["path"] for r in db().execute("SELECT path FROM folders")}
-    dirs = sorted((d for d in p.iterdir() if d.is_dir() and not d.name.startswith(".")), key=lambda d: d.name.lower())
-    return jsonify(path=str(p), root=str(browse_root()), parent=str(p.parent) if p != browse_root() else None,
-                   dirs=[dict(name=d.name, path=str(d), picked=str(d) in picked) for d in dirs])
-
-
-@app.delete("/ui/folders/<folder_id>")
-def ui_unpick(folder_id):
-    """Un-pick an album: takes it out of albums.yml and forgets the index only, never touches a file. A scan of it still
-    running stops at its next batch (scan_folder checks the folder row)."""
-    f = folder_by_id(folder_id)
-    if f is None:
-        return jsonify(ok=True)
-    p = Path(f["path"])
-    if p == upload_dir():
-        return err("This is the upload folder: change upload_folder in albums.yml to stop showing it", 400, "Bad Request")
-    with _albums_lock:
-        try:
-            up, ents = read_albums()
-        except (OSError, ValueError, yaml.YAMLError) as e:
-            return err(f"albums.yml cannot be read, fix it first: {e}", 409, "Conflict")
-        write_albums(up, [(q, n) for q, n in ents if album_path(q) != p])
-        apply_albums(force=True)
-    return jsonify(ok=True)
 
 
 def _rel(p):
@@ -2661,104 +2169,6 @@ def _albums_edit(fn):
         write_albums(*r)  # (up, ents) or (up, ents, covers)
         apply_albums(force=True)
     return None
-
-
-@app.post("/ui/albums")
-def ui_new_album():
-    """PH61: a new album = a new empty folder under the library root (made here) listed in albums.yml."""
-    name = str((request.get_json(silent=True) or {}).get("name", "")).strip()
-    if not name or len(name) > 100 or name.startswith(".") or any(c in name for c in '/\\\0'):
-        return err("Give a plain folder name (no slashes, not starting with a dot)", 400, "Bad Request")
-    p = (browse_root() / name).resolve()
-    if p.parent != browse_root().resolve():
-        return err("Give a plain folder name", 400, "Bad Request")
-    try:
-        p.mkdir()  # fails if the name is taken, also by a folder made since any check we could do first
-    except FileExistsError:
-        return err("A folder with that name already exists: use Add folder to pick it", 409, "Conflict")
-    # PH107: if albums.yml cannot be read or written the album is not made, so its folder goes too: otherwise it stays
-    # behind unlisted, and trying the same name again after fixing albums.yml says it "already exists"
-    try:
-        bad = _albums_edit(lambda up, ents: (up, ents + [(_rel(p), None)]))
-    except OSError as e:
-        bad = err(f"albums.yml cannot be written: {e}", 500, "Internal Server Error")
-    if bad:
-        try:
-            p.rmdir()  # only ever the empty folder made just above (rmdir refuses one with anything in it)
-        except OSError:
-            pass
-        return bad
-    return jsonify(id=aid(str(p)), path=str(p)), 201
-
-
-@app.put("/ui/folders/<folder_id>")
-def ui_rename_album(folder_id):
-    """PH61: show an album under another name (albums.yml `name`); the folder keeps its name. Empty = the folder's own."""
-    f = folder_by_id(folder_id)
-    if f is None:
-        return err("Not found", 404, "Not Found")
-    name = str((request.get_json(silent=True) or {}).get("name", "")).strip()[:100] or None
-    p = Path(f["path"])
-
-    def edit(up, ents):
-        if p == upload_dir() and not any(album_path(q) == p for q, _ in ents):
-            ents = ents + [(_rel(p), None)]  # the upload folder is only implicitly listed: naming it lists it
-        return up, [(q, name if album_path(q) == p else n) for q, n in ents]
-    return _albums_edit(edit) or jsonify(ok=True)
-
-
-@app.post("/ui/folders/<folder_id>/upload-folder")
-def ui_set_upload_folder(folder_id):
-    """PH61: make this album the upload album (uploads land in it, it opens with the PIN). Needs the PIN itself: it moves the lock.
-    The old upload folder stays listed as an ordinary album (remove it from the menu if you do not want it)."""
-    if not unlocked():
-        abort(403)
-    f = folder_by_id(folder_id)
-    if f is None:
-        return err("Not found", 404, "Not Found")
-    p, old = Path(f["path"]), upload_dir()
-
-    def edit(up, ents):
-        if old is not None and old != p and old.is_dir() and not any(album_path(q) == old for q, _ in ents):
-            ents = ents + [(_rel(old), None)]
-        return _rel(p), ents
-    return _albums_edit(edit) or jsonify(ok=True)
-
-
-@app.post("/ui/albums/order")
-def ui_album_order():
-    """PH79: the sidebar order (drag and drop): ids of the albums in the wanted order, written to albums.yml."""
-    ids = (request.get_json(silent=True) or {}).get("ids")
-    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
-        return err("ids must be a list of album ids", 400, "Bad Request")
-    rank = {i: k for k, i in enumerate(ids)}
-
-    def edit(up, ents):
-        return up, sorted(ents, key=lambda e: rank.get(aid(str(album_path(e[0]))), len(rank)))
-    return _albums_edit(edit) or jsonify(ok=True)
-
-
-@app.post("/ui/folders/<folder_id>/cover")
-def ui_album_cover(folder_id):
-    """PH79: "Use as album cover": the photo must be inside the album; {assetId: null} goes back to the newest photo."""
-    f = folder_by_id(folder_id) or abort(404)
-    a_id = (request.get_json(silent=True) or {}).get("assetId")
-    rel = None
-    if a_id:
-        a = _asset(a_id)
-        if not a["path"].startswith(f["path"].rstrip("/") + "/"):
-            return err("That photo is not in this album", 400, "Bad Request")
-        rel = _rel(Path(a["path"]))
-    key = _rel(Path(f["path"]))
-
-    def edit(up, ents):
-        cv = {k: v for k, v in read_covers().items() if str(album_path(k)) != f["path"]}
-        if rel:
-            cv[key] = rel
-        if Path(f["path"]) != upload_dir() and not any(album_path(q) == Path(f["path"]) for q, _ in ents):
-            return err("Not an album in albums.yml", 409, "Conflict")
-        return up, ents, cv
-    return _albums_edit(edit) or jsonify(ok=True)
 
 
 # ---- trash (PH18): one photo at a time, outside the Syncthing tree, restorable, 30 days ----
@@ -2845,49 +2255,6 @@ def _delete_asset(asset_id):
     return True
 
 
-@app.delete("/ui/assets/<asset_id>")
-def ui_delete(asset_id):
-    if (request.get_json(silent=True) or {}).get("confirm") is not True:
-        return err("Deleting needs confirm: true", 400, "Bad Request")
-    if not _delete_asset(asset_id):
-        return err("File not found", 404, "Not Found")
-    return jsonify(ok=True)
-
-
-@app.post("/ui/assets/delete")
-def ui_delete_many():
-    """Several photos picked by hand (never a folder or album) go to the trash; each one is restorable."""
-    j = request.get_json(silent=True) or {}
-    ids = j.get("ids")
-    if j.get("confirm") is not True:
-        return err("Deleting needs confirm: true", 400, "Bad Request")
-    if not isinstance(ids, list) or not ids or len(ids) > 1000 or not all(isinstance(i, str) for i in ids):
-        return err("ids must be 1 to 1000 asset ids", 400, "Bad Request")
-    done = 0
-    for i in dict.fromkeys(ids):
-        try:
-            done += bool(_delete_asset(i))
-        except HTTPException:  # unknown (404) or hidden while locked (403): counts as failed, the rest still go
-            pass
-    return jsonify(deleted=done, failed=len(set(ids)) - done)
-
-
-@app.delete("/ui/assets/<asset_id>/live-video")
-def ui_delete_live_video(asset_id):
-    """Delete only the clip of a Live Photo (to the trash, restorable); the photo stays and becomes a plain photo."""
-    if (request.get_json(silent=True) or {}).get("confirm") is not True:
-        return err("Deleting needs confirm: true", 400, "Bad Request")
-    _asset(asset_id)
-    vid = live_video_of(asset_id)
-    v = db().execute("SELECT * FROM assets WHERE id=?", (vid,)).fetchone() if vid else None
-    if v is None:
-        return err("This photo has no Live Photo video", 404, "Not Found")
-    _trash_asset(v, hidden=is_hidden(v["path"]))
-    db().execute("DELETE FROM live WHERE still_id=?", (asset_id,))
-    db().commit()
-    return jsonify(ok=True)
-
-
 def _trash_meta(asset_id):
     """meta.json of one trashed item; 404 if unknown, 403 if it was hidden and the album is locked."""
     d = trash_dir() / Path(asset_id).name
@@ -2917,15 +2284,6 @@ def _trash_items(open_):
     return out
 
 
-@app.get("/ui/trash")
-def ui_trash():
-    """A read never deletes: expired items are purged by the background worker once a day (PH73)."""
-    out = [dict(id=d.name, name=m["name"], path=m["path"], deleted=iso(m["deleted"]), kind=m.get("kind"),
-                daysLeft=max(0, math.ceil(TRASH_DAYS - (time.time() - m["deleted"]) / 86400)))  # PH126: rounded up: 0 only when due
-           for m, d in _trash_items(unlocked())]
-    return jsonify(sorted(out, key=lambda x: x["deleted"], reverse=True))
-
-
 _trash_count_cache = (None, 0)
 
 
@@ -2937,43 +2295,6 @@ def trash_count():
     if _trash_count_cache[0] != key:
         _trash_count_cache = (key, len(_trash_items(open_)))
     return _trash_count_cache[1]
-
-
-@app.get("/ui/counts")
-def ui_counts():
-    """PH63: the sidebar numbers: All photos counted like the timeline (nested albums once, no upload album, no hidden)."""
-    n = db().execute(f"SELECT COUNT(*) FROM assets WHERE {NOT_LIVE_VIDEO}").fetchone()[0]
-    # PH104: favorites counted like the Favorites view: a hidden, upload-album or no-longer-there favorite is not shown
-    # there, so it is not in the number either (it also said a hidden favorite existed without the PIN)
-    favs, fav = sorted(fav_paths()), 0
-    for k in range(0, len(favs), 500):
-        part = favs[k:k + 500]
-        fav += db().execute(f"SELECT COUNT(*) FROM assets WHERE path IN ({','.join('?' * len(part))}) AND {NOT_LIVE_VIDEO}",
-                            part).fetchone()[0]
-    return jsonify(all=n, trash=trash_count(), favorites=fav)
-
-
-@app.get("/ui/trash/<asset_id>/thumbnail")
-def ui_trash_thumb(asset_id):
-    """Made once and kept beside meta.json (PH73), so opening Trash is no decode storm."""
-    d, m = _trash_meta(asset_id)
-    cached = d / ".thumb.webp"
-    if not cached.exists():
-        try:
-            with _render_slot:
-                src = d / m["name"]
-                im = video_frame(src, 250) if m.get("kind") == "VIDEO" else open_small(src, 250)
-                with im:
-                    im = ImageOps.exif_transpose(im)
-                    im.thumbnail((250, 250))
-                    tmp = d / f".thumb.{secrets.token_hex(4)}.tmp"
-                    im.convert("RGB").save(tmp, "WEBP", quality=70)
-                    tmp.replace(cached)
-        except BAD_IMAGE + (subprocess.SubprocessError, KeyError):
-            abort(404)
-    resp = send_file(cached, mimetype="image/webp", max_age=86400)
-    resp.headers["Cache-Control"] = "private, max-age=86400"  # _no_store turns it into no-store for a private item
-    return resp
 
 
 def _free_name(dst: Path, taken=()):
@@ -3040,19 +2361,6 @@ def _restore_item(d, m, rename=False):
     return dst
 
 
-@app.post("/ui/trash/<asset_id>/restore")
-def ui_restore(asset_id):
-    d, m = _trash_meta(asset_id)
-    rename = bool((request.get_json(silent=True) or {}).get("rename"))
-    try:
-        dst = _restore_item(d, m, rename)
-    except FileExistsError:
-        return err("A file with that name is already there", 409, "Conflict")
-    except PermissionError:
-        return err("Original location is outside the library", 400, "Bad Request")
-    return jsonify(ok=True, name=dst.name, renamed=dst != Path(m["path"]))
-
-
 def _picked_trash(ids):
     """Trash items by id (all visible ones when ids is None), each gated like a single one."""
     if ids is None:
@@ -3070,111 +2378,14 @@ def _picked_trash(ids):
     return out
 
 
-@app.post("/ui/trash/restore")
-def ui_restore_many():
-    """PH74: Restore all (no ids) or the selected ones; a taken name is restored under a free one."""
-    ok, failed = 0, 0
-    for m, d in _picked_trash((request.get_json(silent=True) or {}).get("ids")):
-        try:
-            _restore_item(d, m, rename=True)
-            ok += 1
-        except (OSError, ValueError, KeyError):
-            failed += 1
-    return jsonify(restored=ok, failed=failed)
-
-
-@app.post("/ui/trash/delete")
-def ui_trash_delete():
-    """PH74: Delete forever: the selected items, or every visible item with {"all": true, "confirm": "EMPTY"} (typed by
-    the user). Hidden/upload items stay unless the album is unlocked. Besides the 30-day purge, the only place a file is destroyed."""
-    b = request.get_json(silent=True) or {}
-    if b.get("all"):
-        if b.get("confirm") != "EMPTY":
-            return err('Emptying the trash needs confirm: "EMPTY"', 400, "Bad Request")
-        items = _picked_trash(None)
-    else:
-        if b.get("confirm") is not True:
-            return err("Deleting forever needs confirm: true", 400, "Bad Request")
-        items = _picked_trash(b.get("ids"))
-    n = 0
-    for m, d in items:
-        if m.get("livePartner"):
-            shutil.rmtree(trash_dir() / Path(m["livePartner"]).name, ignore_errors=True)
-        shutil.rmtree(d, ignore_errors=True)
-        n += 1
-    return jsonify(deleted=n)
-
-
 # ---- the web app ----
-@app.get("/")
-@app.get("/photos")
-def index():
-    return send_file(Path(__file__).with_name("index.html"), mimetype="text/html", max_age=0)
-
-
-@app.get("/app.js")
-def app_js():
-    return send_file(Path(__file__).with_name("app.js"), mimetype="text/javascript", max_age=0)
-
-
-@app.get("/manifest.webmanifest")
-def manifest():
-    """PH87: installable app; Android's share sheet lists Photos and posts the files to /ui/share."""
-    m = dict(name="Negative", short_name="Negative", start_url="/#/all", scope="/", display="standalone",
-             background_color="#edeef0", theme_color="#2c68a6",
-             icons=[dict(src="/icon-192.png", sizes="192x192", type="image/png"), dict(src="/icon-512.png", sizes="512x512", type="image/png")],
-             share_target=dict(action="/ui/share", method="POST", enctype="multipart/form-data",
-                               params=dict(files=[dict(name="photos", accept=["image/*", "video/*", ".heic", ".heif"])])))
-    return Response(json.dumps(m), mimetype="application/manifest+json")
-
-
-@app.get("/sw.js")
-def service_worker():
-    return send_file(Path(__file__).with_name("sw.js"), mimetype="text/javascript", max_age=0)
-
-
-@app.get("/icon-<int:n>.png")
-def app_icon(n):
-    if n not in (192, 512):
-        abort(404)
-    return send_file(Path(__file__).with_name(f"icon-{n}.png"), mimetype="image/png", max_age=86400)
 
 
 VENDOR = {"leaflet.js": "text/javascript", "leaflet.markercluster.js": "text/javascript", "leaflet.css": "text/css",
           "MarkerCluster.css": "text/css", "MarkerCluster.Default.css": "text/css", "world.json": "application/json"}
 
 
-@app.get("/vendor/<name>")
-def vendor(name):
-    """PH77: the map's libraries and world outline, served from here (nothing is fetched from the internet)."""
-    if name not in VENDOR:
-        abort(404)
-    return send_file(Path(__file__).with_name("vendor") / name, mimetype=VENDOR[name], max_age=86400)
-
-
-@app.get("/favicon.png")
-@app.get("/favicon.ico")
-def favicon():
-    return send_file(Path(__file__).with_name("favicon.png"), mimetype="image/png", max_age=86400)
-
-
 # ---- formats and conversions ----
-@app.get("/ui/formats")
-def ui_formats():
-    """Count per file format in the current scope (album / favorites), ignoring any format filter."""
-    sql, par = _bucket_rows({k: v for k, v in request.args.items() if k != "format"})
-    n: dict = {}
-    for r in db().execute(sql.replace("SELECT *", f"SELECT {_EXT_SQL} e, COUNT(*) k", 1) + " GROUP BY e", par):  # PH66: counted in SQL
-        f = _EXT_FMT.get("." + (r["e"] or ""))
-        if f:
-            n[f] = n.get(f, 0) + r["k"]
-    return jsonify([dict(format=k, count=n[k]) for k in FORMATS if k in n])
-
-
-@app.get("/ui/convert/ops")
-def ui_convert_ops():
-    a = _asset(request.args.get("id", ""))
-    return jsonify(convert.ops_for(os.path.splitext(a["name"])[1]))
 
 
 _cjobs: dict = {}  # job id -> {"state","progress","assetId","name","error"}
@@ -3196,71 +2407,6 @@ def _index_new(folder_id, out: Path, hidden=False, src=None):
         if hidden and new is not None:
             set_hidden(new, True)  # hidden.json too, so a rescan keeps it hidden
     return str(uuid.uuid5(NS, "file:" + str(out)))
-
-
-@app.post("/ui/convert")
-def ui_convert():
-    b = request.get_json(silent=True) or {}
-    a = _asset(b.get("id", ""))
-    src = Path(_file(a))
-    video = a["kind"] == "VIDEO"
-    try:
-        p = convert.check(b.get("op", ""), src.suffix, b, video)
-    except convert.BadRequest as e:
-        return err(str(e), 400, "Bad Request")
-    work = data_dir() / "convert-tmp"
-    work.mkdir(exist_ok=True)
-    op, fid, hid = b["op"], a["folder_id"], is_hidden(a["path"])
-    if not video:
-        try:
-            with _img_slot:
-                out = convert.convert_image(src, op, p, work)
-        except convert.BadRequest as e:
-            return err(str(e), 400, "Bad Request")
-        except BAD_IMAGE as e:
-            return err("Could not convert: %s" % e, 422, "Unprocessable Entity")
-        return jsonify(assetId=_index_new(fid, out, hid, src), name=out.name), 201
-    jid = secrets.token_hex(6)
-    job = _cjobs[jid] = {"state": "queued", "progress": 0, "name": src.name}
-    for k in [k for k, v in _cjobs.items() if v["state"] in ("done", "error")][:-20]:
-        _cjobs.pop(k, None)  # keep the last 20 finished jobs
-
-    def run():
-        with _vid_slot:
-            job["state"] = "running"
-            try:
-                out = convert.convert_video(src, op, p, work, lambda n: job.update(progress=n))
-                job.update(state="done", progress=100, assetId=_index_new(fid, out, hid, src), name=out.name)
-            except Exception as e:
-                app.logger.exception("video conversion failed")
-                job.update(state="error", error=str(e))
-    threading.Thread(target=run, daemon=True).start()
-    return jsonify(job=jid), 202
-
-
-@app.get("/ui/convert/<jid>")
-def ui_convert_job(jid):
-    return jsonify(_cjobs.get(jid) or abort(404))
-
-
-@app.post("/ui/rotate")
-def ui_rotate():
-    """Turn a photo left or right in the app. Stored here only: the file on disk is not modified."""
-    b = request.get_json(silent=True) or {}
-    a = _asset(b.get("id", ""))
-    if a["kind"] != "IMAGE" or b.get("direction") not in ("left", "right"):
-        return err("Only photos can be turned, left or right", 400, "Bad Request")
-    if not os.path.isfile(a["path"]):  # PH93: turning drops the cached renders, which could not be made again now
-        return err("The photo's disk is not connected right now; try again when it is", 409, "Conflict")
-    deg = (rot_of(a["id"]) + (90 if b["direction"] == "right" else 270)) % 360
-    if deg:
-        db().execute("INSERT OR REPLACE INTO rotations VALUES(?,?)", (a["id"], deg))
-    else:
-        db().execute("DELETE FROM rotations WHERE id=?", (a["id"],))
-    db().commit()
-    for f in (data_dir() / "thumbs").glob(f"{a['id']}-*.webp"):
-        f.unlink(missing_ok=True)
-    return jsonify(rotation=deg)
 
 
 def _fmt(v):
@@ -3354,90 +2500,6 @@ def video_metadata(p: Path):
         rows += [(k, _fmt(v)) for k, v in (s.get("tags") or {}).items()]
         sec.append((f"Stream {i}: {s.get('codec_type')}", [(k, v) for k, v in rows if v not in (None, "", "0/0")]))
     return sec
-
-
-@app.get("/ui/metadata/<asset_id>")
-def ui_metadata(asset_id):
-    """Everything readable about one file: filesystem facts, then image EXIF/GPS/profile or video streams."""
-    a = _asset(asset_id)
-    p = Path(_file(a))
-    st = p.stat()
-    src = a["date_src"] if "date_src" in a.keys() else None
-    rel = _rel(p) if inside_root(p) else a["path"]
-    sec = [("File", [("Name", a["name"]), ("Folder", str(Path(rel).parent)), ("Size", human_size(st.st_size)),
-                     ("Type", mimetypes.guess_type(a["name"])[0] or "unknown"), ("Modified", nice_date(local_iso(st.st_mtime))),
-                     ("Date shown", nice_date(a["taken"])), ("Date from", DATE_SOURCES.get(src, "unknown"))]
-            + ([("Added", nice_date(local_iso(a["added"])))] if "added" in a.keys() and a["added"] else [])
-            + ([("Shown turned", f"{rot_of(a['id'])} degrees (the file is unchanged)")] if rot_of(a["id"]) else []))]
-    gp = db().execute("SELECT lat, lon, city, cc FROM geo WHERE asset_id=? AND lat IS NOT NULL", (a["id"],)).fetchone()
-    if gp:
-        sec.append(("Place", [("Location", f"{gp['lat']:.5f}, {gp['lon']:.5f}")] + ([("Near", f"{gp['city']}, {gp['cc']}")] if gp["city"] else [])
-                    + [("Map", f"#/map/{gp['lat']:.5f},{gp['lon']:.5f}")]))
-    try:
-        sec += video_metadata(p) if a["kind"] == "VIDEO" else image_metadata(p)
-        lv = db().execute("SELECT a.* FROM live l JOIN assets a ON a.id=l.video_id WHERE l.still_id=?", (a["id"],)).fetchone()
-        if lv:
-            sec.append(("Live Photo video", [("Name", lv["name"]), ("Size", f"{lv['size']:,} bytes")]))
-            sec += [("Live Photo video: " + t, r) for t, r in video_metadata(Path(lv["path"]))[:1]]
-    except Exception as e:
-        sec.append(("Metadata", [("Could not read", str(e)[:200])]))
-    return jsonify([dict(title=t, rows=[[k, "" if v is None else str(v)] for k, v in r]) for t, r in sec])
-
-
-# ---- PH77 map, PH80 library dashboard ----
-@app.get("/ui/map")
-def ui_map():
-    """Every photo with GPS as compact columns (id, lat, lon), the same set the timeline shows (never hidden or upload
-    album photos). The page clusters them; nothing leaves the tailnet (no tile server: a bundled world outline)."""
-    rows = db().execute(f"SELECT g.asset_id id, g.lat, g.lon, substr(a.taken, 1, 10) day FROM geo g JOIN assets a ON a.id = g.asset_id "
-                        f"WHERE g.lat IS NOT NULL AND {NOT_LIVE_VIDEO}").fetchall()  # PH125: one scan, not a join plus an IN
-    # PH120: each pin's day, so the page can show only a date range
-    return jsonify(id=[r["id"] for r in rows], lat=[round(r["lat"], 5) for r in rows], lon=[round(r["lon"], 5) for r in rows],
-                   day=[r["day"] or "" for r in rows])
-
-
-@app.get("/ui/stats")
-def ui_stats():
-    """One page of numbers: per album, formats, oldest/newest, background workers, last scan, disk free."""
-    d, up = db(), upload_dir()
-    albums_ = []
-    for f in ordered_folders():
-        cond, par = under(f["path"])
-        r = d.execute(f"SELECT SUM(kind='IMAGE') i, SUM(kind='VIDEO') v, COALESCE(SUM(size),0) b, MIN(taken) a, MAX(taken) z "
-                      f"FROM assets WHERE {cond} AND {_shown(f, up)}", par).fetchone()
-        albums_.append(dict(id=f["id"], name=f["name"], photos=r["i"] or 0, videos=r["v"] or 0, bytes=r["b"], first=r["a"], last=r["z"],
-                            upload=up is not None and Path(f["path"]) == up))
-    tot = d.execute(f"SELECT SUM(kind='IMAGE') i, SUM(kind='VIDEO') v, COALESCE(SUM(size),0) b, MIN(taken) a, MAX(taken) z FROM assets WHERE {NOT_LIVE_VIDEO}").fetchone()
-    old = d.execute(f"SELECT id, name, taken FROM assets WHERE {NOT_LIVE_VIDEO} ORDER BY taken ASC LIMIT 1").fetchone()
-    new = d.execute(f"SELECT id, name, taken FROM assets WHERE {NOT_LIVE_VIDEO} ORDER BY taken DESC LIMIT 1").fetchone()
-    fmts = {}
-    for r in d.execute(f"SELECT {_EXT_SQL} e, COUNT(*) k, COALESCE(SUM(size),0) b FROM assets WHERE {NOT_LIVE_VIDEO} GROUP BY e"):
-        k = _EXT_FMT.get("." + (r["e"] or ""), r["e"] or "?")
-        x = fmts.setdefault(k, [0, 0])
-        x[0] += r["k"]
-        x[1] += r["b"]
-    imgs = d.execute("SELECT COUNT(*) FROM assets WHERE kind='IMAGE'").fetchone()[0]
-    allv = d.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
-    src = {r[0] or "?": r[1] for r in d.execute(f"SELECT date_src, COUNT(*) FROM assets WHERE {NOT_LIVE_VIDEO} GROUP BY date_src")}
-    try:
-        du = shutil.disk_usage(str(browse_root()))
-        disk = dict(free=du.free, total=du.total)
-    except Exception:
-        disk = None
-    pick = lambda r: dict(id=r["id"], name=r["name"], taken=r["taken"]) if r else None
-    return jsonify(
-        total=dict(photos=tot["i"] or 0, videos=tot["v"] or 0, bytes=tot["b"]), albums=albums_, oldest=pick(old), newest=pick(new),
-        formats=sorted([dict(format=k, count=v[0], bytes=v[1]) for k, v in fmts.items()], key=lambda x: -x["count"]),
-        dates=src,
-        workers=dict(
-            thumbnails=dict(done=sum(1 for f in (data_dir() / "thumbs").glob("*-250.webp")), of=allv),
-            faces=dict(done=d.execute("SELECT COUNT(*) FROM face_done WHERE asset_id IN (SELECT id FROM assets)").fetchone()[0], of=imgs),
-            search=dict(done=d.execute("SELECT COUNT(*) FROM clip WHERE asset_id IN (SELECT id FROM assets)").fetchone()[0], of=allv),
-            places=dict(done=d.execute("SELECT COUNT(*) FROM geo WHERE asset_id IN (SELECT id FROM assets)").fetchone()[0], of=allv,
-                        withGps=d.execute("SELECT COUNT(*) FROM geo WHERE lat IS NOT NULL").fetchone()[0]),
-            checksums=dict(done=d.execute("SELECT COUNT(*) FROM assets WHERE sha1 IS NOT NULL").fetchone()[0], of=allv)),
-        people=d.execute("SELECT COUNT(*) FROM persons").fetchone()[0], named=d.execute("SELECT COUNT(*) FROM persons WHERE name!=''").fetchone()[0],
-        lastScan=iso(_last_scan["at"]) if _last_scan["at"] else None, watching=_watch_state(), disk=disk)
 
 
 # ---- people (faces) ----
@@ -3736,27 +2798,6 @@ def people_rows(hidden=False, everyone=False):
         f"ORDER BY (p.name = ''), cnt DESC, p.name", (1 if hidden else 0,)).fetchall()
 
 
-@app.get("/ui/people")
-def ui_people():
-    rows = people_rows(request.args.get("hidden") == "1")
-    if request.args.get("fav") == "1":  # PH121: the Favorites filter
-        rows = [r for r in rows if r["fav"]]
-    lim = request.args.get("limit", "")
-    if lim.isdigit():  # PH126: Explore shows 14, it does not need all 1,400
-        rows = rows[:int(lim)]
-    return jsonify([dict(id=r["id"], name=r["name"], count=r["cnt"], birth=r["birth"], fav=bool(r["fav"])) for r in rows])
-
-
-@app.get("/ui/faces/status")
-def ui_faces_status():
-    d = db()
-    total = d.execute("SELECT COUNT(*) FROM assets WHERE kind='IMAGE'").fetchone()[0]
-    done = d.execute("SELECT COUNT(*) FROM face_done WHERE asset_id IN (SELECT id FROM assets)").fetchone()[0]
-    return jsonify(enabled=faces.available() and cfg("PHOTOS_FACES", "1") != "0", photos=total, scanned=done,
-                   faces=d.execute("SELECT COUNT(*) FROM faces").fetchone()[0],
-                   people=len(people_rows()))
-
-
 def _person(pid):
     return db().execute("SELECT * FROM persons WHERE id=?", (pid,)).fetchone() or abort(404)
 
@@ -3792,212 +2833,10 @@ def ui_person_update(pid):
     return jsonify(id=pid, name=name, hidden=bool(hidden), isFavorite=bool(fav), birthDate=birth)
 
 
-@app.post("/ui/people/hide-unnamed")
-def ui_people_hide_unnamed():
-    """PH83: hide (Don't show more) every unnamed person seen in fewer than `below` photos (2..50); returns their ids for Undo."""
-    b = request.get_json(silent=True) or {}
-    try:
-        below = min(50, max(2, int(b.get("below", 5))))
-    except (TypeError, ValueError, OverflowError):  # PH114: JSON 1e999 is inf
-        return err("below must be a number", 400, "Bad Request")
-    if b.get("confirm") is not True:
-        return err("Needs confirm: true", 400, "Bad Request")
-    ids = [r["id"] for r in people_rows(everyone=True) if not r["name"] and r["cnt"] < below]
-    db().executemany("UPDATE persons SET hidden=1 WHERE id=?", [(i,) for i in ids])
-    db().commit()
-    return jsonify(hidden=len(ids), ids=ids)
-
-
-@app.post("/ui/people/show")
-def ui_people_show():
-    """Undo of hide-unnamed: show these people again."""
-    ids = (request.get_json(silent=True) or {}).get("ids")
-    if not isinstance(ids, list) or len(ids) > 20000 or not all(isinstance(i, str) for i in ids):
-        return err("ids must be a list", 400, "Bad Request")
-    db().executemany("UPDATE persons SET hidden=0 WHERE id=?", [(i,) for i in ids])
-    db().commit()
-    return jsonify(shown=len(ids))
-
-
-@app.post("/ui/people/<pid>/merge")
-def ui_person_merge(pid):
-    """Fold this person into another one (same person, found as two groups)."""
-    src, dst = _person(pid), _person((request.get_json(silent=True) or {}).get("into", ""))
-    if src["id"] == dst["id"]:
-        return err("Pick a different person", 400, "Bad Request")
-    c = db()
-    cen = faces.merge_centroid(np.frombuffer(dst["centroid"], np.float32), dst["n"], np.frombuffer(src["centroid"], np.float32), src["n"])
-    c.execute("UPDATE faces SET person_id=? WHERE person_id=?", (dst["id"], src["id"]))
-    best = src if (src["cover_q"] or 0) > (dst["cover_q"] or 0) else dst
-    c.execute("UPDATE persons SET centroid=?, n=?, name=?, cover=?, cover_q=?, birth=?, fav=? WHERE id=?",
-              (cen.tobytes(), dst["n"] + src["n"], dst["name"] or src["name"], best["cover"], best["cover_q"],
-               dst["birth"] or src["birth"], int(bool(dst["fav"] or src["fav"])), dst["id"]))  # PH124: neither is lost
-    c.execute("DELETE FROM persons WHERE id=?", (src["id"],))
-    c.commit()
-    return jsonify(id=dst["id"])
-
-
 SUGGEST_MIN = 0.30  # centroid similarity below SAME_PERSON (0.40, which would already have joined them) but close enough to ask
 
 
-@app.get("/ui/people/suggestions")
-def ui_people_suggestions():
-    """PH55: unnamed groups that look like a named person: one question each, best match first."""
-    c = db()
-    rows = people_rows(everyone=True)  # one pass: the unnamed groups people_rows() lists are those seen MIN_SHOW times
-    named = [r for r in rows if r["name"]]
-    unnamed = [r for r in rows if not r["name"] and r["cnt"] >= faces.MIN_SHOW]
-    if not named or not unnamed:
-        return jsonify([])
-    # PH106: every centroid in one read and every pair in one matrix product, not a query and a Python dot product
-    # per group (1,400 groups and 40 names: 1,400 queries and 54,000 dot products per call)
-    blob = dict(c.execute("SELECT id, centroid FROM persons WHERE centroid IS NOT NULL"))
-    named = [n for n in named if n["id"] in blob]
-    unnamed = [r for r in unnamed if r["id"] in blob]
-    if not named or not unnamed:
-        return jsonify([])
-    sims = (np.stack([np.frombuffer(blob[r["id"]], np.float32) for r in unnamed])
-            @ np.stack([np.frombuffer(blob[n["id"]], np.float32) for n in named]).T)
-    col = {n["id"]: j for j, n in enumerate(named)}
-    row = {r["id"]: i for i, r in enumerate(unnamed)}
-    for src, dst in c.execute("SELECT src, dst FROM merge_no"):
-        if src in row and dst in col:
-            sims[row[src], col[dst]] = -np.inf  # "not the same person" was answered
-    out = []
-    for i, r in enumerate(unnamed):
-        j = int(np.argmax(sims[i]))
-        if sims[i, j] >= SUGGEST_MIN:
-            out.append(dict(id=r["id"], count=r["cnt"], intoId=named[j]["id"], intoName=named[j]["name"], score=round(float(sims[i, j]), 2)))
-    return jsonify(sorted(out, key=lambda x: -x["score"])[:12])
-
-
-@app.post("/ui/people/<pid>/not-same")
-def ui_people_not_same(pid):
-    _person(pid)
-    other = (request.get_json(silent=True) or {}).get("as", "")
-    _person(other)
-    db().execute("INSERT OR IGNORE INTO merge_no VALUES(?,?)", (pid, other))
-    db().commit()
-    return jsonify(ok=True)
-
-
-@app.get("/ui/people/<pid>/faces")
-def ui_person_faces(pid):
-    """PH56: this person's faces, the least like their average first, so a wrong one is easy to find."""
-    p = _person(pid)
-    cen = np.frombuffer(p["centroid"], np.float32)
-    rows = db().execute("SELECT f.id, f.asset_id, f.emb FROM faces f JOIN assets a ON a.id=f.asset_id "
-                        "WHERE f.person_id=? AND a.path NOT IN (SELECT path FROM hidden UNION SELECT v.path FROM live l JOIN assets v ON v.id=l.video_id JOIN assets s ON s.id=l.still_id JOIN hidden h ON h.path=s.path) AND NOT (a.path >= upl_lo() AND a.path < upl_hi())", (pid,)).fetchall()
-    sims = sorted(((float(np.frombuffer(r["emb"], np.float32) @ cen), r) for r in rows), key=lambda t: t[0])[:48]
-    return jsonify([dict(faceId=r["id"], assetId=r["asset_id"], score=round(sc, 2)) for sc, r in sims])
-
-
-@app.get("/ui/assets/<asset_id>/faces")
-def ui_asset_faces(asset_id):
-    _asset(asset_id)
-    rows = db().execute("SELECT f.id fid, f.person_id, p.name, p.birth FROM faces f LEFT JOIN persons p ON p.id=f.person_id "
-                        "WHERE f.asset_id=? AND COALESCE(p.hidden, 0)=0 ORDER BY f.x", (asset_id,)).fetchall()
-    return jsonify([dict(faceId=r["fid"], personId=r["person_id"], name=r["name"] or "", birth=r["birth"]) for r in rows])
-
-
 TAG_BOX = 0.12   # side of the box (fraction of the picture) for a face the detector missed
-
-
-@app.post("/ui/assets/<asset_id>/faces")
-def ui_tag_person(asset_id):
-    """PH49: tag a person who already has a name at a point (x, y = fractions of the picture as the viewer shows it, rotation
-    included). A detected face under the point is given to that person; otherwise a small box is added there."""
-    a = _asset(asset_id)
-    j = request.get_json(silent=True) or {}
-    c = db()
-    pid = j.get("personId")
-    p = c.execute("SELECT * FROM persons WHERE id=?", (pid,)).fetchone() if isinstance(pid, str) else None
-    if p is None or not p["name"] or not p["centroid"]:
-        return err("Pick a person who already has a name", 400, "Bad Request")
-    if a["kind"] != "IMAGE":
-        return err("Only photos can be tagged", 400, "Bad Request")
-    try:
-        u, v = float(j["x"]), float(j["y"])
-    except (KeyError, TypeError, ValueError):
-        return err("x and y must be numbers between 0 and 1", 400, "Bad Request")
-    if not (0 <= u <= 1 and 0 <= v <= 1):
-        return err("x and y must be numbers between 0 and 1", 400, "Bad Request")
-    x, y = {90: (v, 1 - u), 180: (1 - u, 1 - v), 270: (1 - v, u)}.get(rot_of(asset_id), (u, v))  # back to the file's own orientation
-    hit = [r for r in c.execute("SELECT * FROM faces WHERE asset_id=?", (asset_id,))
-           if r["x"] <= x <= r["x"] + r["w"] and r["y"] <= y <= r["y"] + r["h"]]
-    if hit:
-        f = min(hit, key=lambda r: r["w"] * r["h"])
-        fid, old = f["id"], f["person_id"]
-        if old != pid:
-            if old:
-                op = c.execute("SELECT name, n FROM persons WHERE id=?", (old,)).fetchone()
-                if op and op["name"] and c.execute("SELECT COUNT(*) FROM faces WHERE person_id=?", (old,)).fetchone()[0] <= 1:
-                    return err(f"That is the only face of {op['name']}", 409, "Conflict")
-            c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
-            if old:
-                c.execute("INSERT OR IGNORE INTO face_not VALUES(?,?)", (fid, old))  # re-clustering must not put it back
-                refresh_person(c, old)
-            refresh_person(c, pid)
-    else:
-        s = TAG_BOX
-        cur = c.execute("INSERT INTO faces(asset_id,x,y,w,h,score,emb,person_id) VALUES(?,?,?,?,?,?,?,?)",
-                        (asset_id, min(max(x - s / 2, 0), 1 - s), min(max(y - s / 2, 0), 1 - s), s, s, 0.05, p["centroid"], pid))
-        fid = cur.lastrowid
-        c.execute("INSERT INTO face_manual VALUES(?)", (fid,))
-        refresh_person(c, pid)
-    c.commit()
-    return jsonify(faceId=fid, personId=pid, name=p["name"], moved=bool(hit))
-
-
-@app.put("/ui/faces/<int:fid>/person")
-def ui_face_person(fid):
-    """PH51: this face on this photo is someone else (another person who already has a name)."""
-    c = db()
-    f = c.execute("SELECT * FROM faces WHERE id=?", (fid,)).fetchone() or abort(404)
-    _asset(f["asset_id"])  # a hidden photo needs the PIN
-    pid = (request.get_json(silent=True) or {}).get("personId")
-    p = c.execute("SELECT * FROM persons WHERE id=?", (pid,)).fetchone() if isinstance(pid, str) else None
-    if p is None or not p["name"]:
-        return err("Pick a person who already has a name", 400, "Bad Request")
-    old = f["person_id"]
-    if old != pid:
-        op = c.execute("SELECT name FROM persons WHERE id=?", (old,)).fetchone() if old else None
-        if op and op["name"] and c.execute("SELECT COUNT(*) FROM faces WHERE person_id=?", (old,)).fetchone()[0] <= 1:
-            return err(f"That is the only face of {op['name']}", 409, "Conflict")
-        c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
-        if old:
-            c.execute("INSERT OR IGNORE INTO face_not VALUES(?,?)", (fid, old))
-            refresh_person(c, old)
-        refresh_person(c, pid)
-        c.commit()
-    return jsonify(faceId=fid, personId=pid, name=p["name"])
-
-
-@app.post("/ui/faces/<int:fid>/not-this-person")
-def ui_face_remove(fid):
-    """The face was put with the wrong person: give it a group of its own (it can then be merged or named properly)."""
-    f = db().execute("SELECT * FROM faces WHERE id=?", (fid,)).fetchone() or abort(404)
-    _asset(f["asset_id"])  # PH100: a face on a hidden or upload-album photo needs the PIN, like every other face edit
-    old = f["person_id"]
-    c = db()
-    op = c.execute("SELECT name FROM persons WHERE id=?", (old,)).fetchone() if old else None
-    if op and op["name"] and c.execute("SELECT COUNT(*) FROM faces WHERE person_id=?", (old,)).fetchone()[0] <= 1:
-        return err(f"That is the only face of {op['name']}: it stays, or the name would be lost", 409, "Conflict")
-    if c.execute("SELECT 1 FROM face_manual WHERE face_id=?", (fid,)).fetchone():  # placed by hand: just take the tag away
-        c.execute("DELETE FROM face_manual WHERE face_id=?", (fid,))
-        c.execute("DELETE FROM faces WHERE id=?", (fid,))
-        if old:
-            refresh_person(c, old)
-        c.commit()
-        return jsonify(personId=None)
-    pid = str(uuid.uuid4())
-    c.execute("INSERT INTO persons(id, centroid, n, cover, cover_q) VALUES(?,?,?,?,?)", (pid, f["emb"], 1, fid, f["score"] * f["w"] * f["h"]))
-    c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
-    if old:
-        c.execute("INSERT OR IGNORE INTO face_not VALUES(?,?)", (fid, old))  # re-clustering must never put it back
-        refresh_person(c, old)
-    c.commit()
-    return jsonify(personId=pid)
 
 
 def _face_crop(fid):
@@ -4021,50 +2860,6 @@ def _face_crop(fid):
         crop.save(tmp, "WEBP", quality=80)
         tmp.replace(out)
     return send_file(out, mimetype="image/webp", max_age=86400)
-
-
-@app.get("/ui/faces/<int:fid>/crop")
-def ui_face_crop(fid):
-    return _face_crop(fid)
-
-
-@app.get("/api/people/<pid>/thumbnail")
-@app.get("/ui/people/<pid>/thumbnail")
-def person_thumbnail(pid):
-    cover = _person(pid)["cover"] or abort(404)
-    if not unlocked() and db().execute("SELECT 1 FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.id=? AND (a.path IN (SELECT path FROM hidden) OR (a.path >= upl_lo() AND a.path < upl_hi()))", (cover,)).fetchone():
-        cover = (db().execute("SELECT f.id FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.person_id=? AND a.path NOT IN (SELECT path FROM hidden UNION SELECT v.path FROM live l JOIN assets v ON v.id=l.video_id JOIN assets s ON s.id=l.still_id JOIN hidden h ON h.path=s.path) AND NOT (a.path >= upl_lo() AND a.path < upl_hi()) "
-                              "ORDER BY f.w*f.h DESC LIMIT 1", (pid,)).fetchone() or abort(404))["id"]
-    return _face_crop(cover)
-
-
-@app.get("/api/people")
-def api_people():
-    hidden = request.args.get("withHidden") == "true"
-    hid = people_rows(hidden=True)  # PH126: once, not twice
-    rows = people_rows() + (hid if hidden else [])
-    nh = len(hid)
-    return jsonify(hasNextPage=False, hidden=nh, total=len(rows), people=[_person_dto(r) for r in rows])
-
-
-@app.get("/api/people/<pid>")
-def api_person(pid):
-    return jsonify(_person_dto(_person(pid)))
-
-
-@app.put("/api/people/<pid>")
-def api_person_update(pid):
-    r = ui_person_update(pid)
-    if isinstance(r, tuple):  # a refusal (bad birthDate) reaches the app as it is
-        return r
-    return jsonify(_person_dto(_person(pid)))
-
-
-@app.get("/api/people/<pid>/statistics")
-def api_person_stats(pid):
-    _person(pid)
-    n = db().execute("SELECT COUNT(DISTINCT f.asset_id) FROM faces f JOIN assets a ON a.id=f.asset_id WHERE f.person_id=? AND a.path NOT IN (SELECT path FROM hidden UNION SELECT v.path FROM live l JOIN assets v ON v.id=l.video_id JOIN assets s ON s.id=l.still_id JOIN hidden h ON h.path=s.path) AND NOT (a.path >= upl_lo() AND a.path < upl_hi())", (pid,)).fetchone()[0]
-    return jsonify(assets=n)
 
 
 # ---- explore: places and "on this day" memories ----
@@ -4159,15 +2954,6 @@ def _geo_worker():
     threading.Thread(target=loop, daemon=True).start()
 
 
-@app.get("/ui/places")
-def ui_places():
-    rows = db().execute(
-        "SELECT g.city, g.cc, MAX(g.region) region, COUNT(*) n, a.id cover, MAX(a.taken) latest FROM geo g JOIN assets a ON a.id=g.asset_id "
-        "WHERE g.city IS NOT NULL AND a.id NOT IN (SELECT video_id FROM live) AND a.path NOT IN (SELECT path FROM hidden UNION SELECT v.path FROM live l JOIN assets v ON v.id=l.video_id JOIN assets s ON s.id=l.still_id JOIN hidden h ON h.path=s.path) AND NOT (a.path >= upl_lo() AND a.path < upl_hi()) GROUP BY g.city, g.cc ORDER BY n DESC, g.city").fetchall()
-    return jsonify([dict(city=r["city"], cc=r["cc"], region=r["region"], count=r["n"], cover=r["cover"],
-                         key=f"{r['city']}|{r['cc']}") for r in rows])
-
-
 MEMORY_MAX_YEARS = 60
 
 
@@ -4185,45 +2971,6 @@ def _memory_years(c=None, days=MEMORY_DAYS):
         if r["d"] in window:
             n[window[r["d"]]] = n.get(window[r["d"]], 0) + r["k"]
     return [(ago, _this_day(ago)[0], n[ago]) for ago in sorted(n)]
-
-
-@app.get("/ui/memories")
-def ui_memories():
-    w = _window(request.args)
-    out = []
-    for ago, yr, n in _memory_years(days=w):
-        _, days = _this_day(ago, window=w)
-        cov = db().execute(f"SELECT id FROM assets WHERE {_day_sql(days)} AND {NOT_LIVE_VIDEO} ORDER BY (kind='IMAGE') DESC, taken DESC LIMIT 1",
-                           _day_par(days)).fetchone()
-        out.append(dict(yearsAgo=ago, year=int(yr), count=n, cover=cov["id"] if cov else None))
-    return jsonify(out)
-
-
-@app.get("/ui/memories/month")
-def ui_memories_month():
-    """PH85: "this month in past years": one card per earlier year with photos in the current month."""
-    mth = _this_month(0)[1]
-    out = []
-    for r in db().execute(f"SELECT substr(taken,1,4) y, COUNT(*) n, MAX(id) cover FROM assets WHERE substr(taken,6,2)=? AND "
-                          f"substr(taken,1,4) < ? AND {NOT_LIVE_VIDEO} GROUP BY y ORDER BY y DESC", (mth, _this_month(0)[0])):
-        cov = db().execute(f"SELECT id FROM assets WHERE (taken >= ? AND taken < ?) AND {NOT_LIVE_VIDEO} ORDER BY (kind='IMAGE') DESC, taken DESC LIMIT 1",
-                           _month_par(f"{r['y']}-{mth}")).fetchone()
-        out.append(dict(yearsAgo=int(_this_month(0)[0]) - int(r["y"]), year=int(r["y"]), month=int(mth), count=r["n"], cover=cov["id"] if cov else None))
-    return jsonify(out)
-
-
-@app.get("/api/memories")
-def api_memories():
-    """Immich-shaped "on this day" memories, one per year, so the phone app can show them too."""
-    ctx, out = dto_ctx(), []
-    for ago, yr, n in _memory_years():
-        _, days = _this_day(ago)
-        rows = db().execute(f"SELECT * FROM assets WHERE {_day_sql(days)} AND {NOT_LIVE_VIDEO} ORDER BY taken LIMIT 200", _day_par(days)).fetchall()
-        now = iso(time.time())
-        out.append(dict(id=str(uuid.uuid5(NS, f"memory:{yr}:{_this_day(0)[1][MEMORY_DAYS][5:]}")), ownerId=_uid(), type="on_this_day",
-                        data=dict(year=int(yr)), isSaved=False, memoryAt=rows[0]["taken"], createdAt=now, updatedAt=now,
-                        assets=[asset_dto(a, ctx=ctx) for a in rows]))
-    return jsonify(out)
 
 
 # ---- /sync/stream: what the Immich phone app uses to build its timeline ----
@@ -4296,7 +3043,7 @@ def _sync_lines(types, fp):
         uid, now, email = user_id(), iso(time.time()), account_email() or ""
         if want & {"AuthUsersV1", "AuthUsersV2"}:
             yield "AuthUserV2", dict(id=uid, email=email, name=user_name(), isAdmin=True, hasProfileImage=False, profileChangedAt=now,
-                                     avatarColor=None, deletedAt=None, oauthId="", pinCode=None if pin_is_default() else "set",
+                                     avatarColor=None, deletedAt=None, oauthId="", pinCode="set" if has_pin() else None,
                                      quotaSizeInBytes=None, quotaUsageInBytes=0, storageLabel=None)
         if "UsersV1" in want:
             yield "UserV1", dict(id=uid, email=email, name=user_name(), hasProfileImage=False, profileChangedAt=now, avatarColor=None, deletedAt=None)
@@ -4384,64 +3131,6 @@ def _sync_lines(types, fp):
         c.close()
 
 
-@app.post("/api/sync/stream")
-def sync_stream():
-    b = request.get_json(silent=True) or {}
-    if not isinstance(b.get("types", []), list):  # PH114
-        return err("types must be a list", 400, "Bad Request")
-    types, th = [t for t in b.get("types", []) if isinstance(t, str)], _tok_hash()
-    app.logger.warning("sync/stream types=%s reset=%s", types, bool(b.get("reset")))  # what the phone app asks for; warning so gunicorn's default level shows it
-    c0 = connect()
-    try:
-        fp, core, derived = _sync_fp_parts(c0, th)
-        unchanged = not b.get("reset") and _sync_acks.get(th, {}).get("SyncCompleteV1") == f"SyncCompleteV1|{fp}"
-        if not unchanged:  # a full send: remember what the phone now has
-            _sync_last[th] = (core, derived, time.time())
-            fp = hashlib.sha1((core + derived).encode()).hexdigest()[:20]
-    finally:
-        c0.close()
-    done = f"SyncCompleteV1|{fp}"
-
-    def gen():
-        if not unchanged:
-            yield json.dumps(dict(type="SyncResetV1", data={}, ack=f"SyncResetV1|{fp}")) + "\n"
-            buf = []  # PH126: lines go out in chunks of 500, not one network write per line (30,000 for 10,000 photos)
-            for typ, data in _sync_lines(types, fp):
-                buf.append(json.dumps(dict(type=typ, data=data, ack=f"{typ}|{fp}"), separators=(",", ":")))
-                if len(buf) >= 500:
-                    yield "\n".join(buf) + "\n"
-                    buf = []
-            if buf:
-                yield "\n".join(buf) + "\n"
-        yield json.dumps(dict(type="SyncCompleteV1", data={}, ack=done)) + "\n"
-
-    return Response(stream_with_context(gen()), mimetype="application/jsonlines+json")
-
-
-@app.post("/api/sync/ack")
-def sync_ack():
-    acks = (request.get_json(silent=True) or {}).get("acks", [])
-    if not isinstance(acks, list):  # PH114
-        return err("acks must be a list", 400, "Bad Request")
-    app.logger.warning("sync/ack %s", [a.split("|", 1)[0] for a in acks if isinstance(a, str)])  # which entity types the phone says it stored
-    store = _sync_acks.setdefault(_tok_hash(), {})
-    for a in acks:
-        if isinstance(a, str) and "|" in a:
-            store[a.split("|", 1)[0]] = a
-    return "", 204
-
-
-@app.get("/api/sync/ack")
-def sync_acks():
-    return jsonify([dict(type=k, ack=v) for k, v in _sync_acks.get(_tok_hash(), {}).items()])
-
-
-@app.delete("/api/sync/ack")
-def sync_ack_delete():
-    _sync_acks.pop(_tok_hash(), None)
-    return "", 204
-
-
 # ---- small endpoints the phone app asks for at start-up (answers shaped like the spec; nothing is stored) ----
 def _example(schema):
     """A minimal valid value for an OpenAPI schema (required fields only): used for settings the app reads but we never change."""
@@ -4467,92 +3156,6 @@ def _ref(name):
     return {"$ref": "#/components/schemas/" + name}
 
 
-@app.get("/api/users/me/preferences")
-@app.put("/api/users/me/preferences")
-def user_preferences():
-    out = _example(_ref("UserPreferencesResponseDto"))
-    out["memories"].update(enabled=True, duration=5)
-    return jsonify(out)
-
-
-@app.get("/api/users/me/onboarding")
-@app.put("/api/users/me/onboarding")
-def user_onboarding():
-    return jsonify(isOnboarded=True)
-
-
-@app.get("/api/server/storage")
-def server_storage():
-    u = shutil.disk_usage(data_dir())
-    gb = lambda n: f"{n / 2**30:.1f} GiB"
-    return jsonify(diskAvailable=gb(u.free), diskAvailableRaw=u.free, diskSize=gb(u.total), diskSizeRaw=u.total,
-                   diskUsagePercentage=round(u.used * 100 / u.total, 2), diskUse=gb(u.used), diskUseRaw=u.used)
-
-
-@app.get("/api/server/statistics")
-def server_statistics():
-    r = db().execute(f"SELECT SUM(kind='IMAGE') p, SUM(kind='VIDEO') v, COALESCE(SUM(size),0) s FROM assets WHERE {NOT_LIVE_VIDEO}").fetchone()
-    return jsonify(photos=r["p"] or 0, videos=r["v"] or 0, usage=r["s"], usagePhotos=0, usageVideos=0,
-                   usageByUser=[dict(userId=user_id(), userName=user_name(), photos=r["p"] or 0, videos=r["v"] or 0, usage=r["s"],
-                                     usagePhotos=0, usageVideos=0, quotaSizeInBytes=None)])
-
-
-@app.get("/api/memories/statistics")
-def memories_statistics():
-    return jsonify(total=len(_memory_years()))
-
-
-@app.get("/api/partners")
-@app.get("/api/notifications")
-@app.get("/api/stacks")
-@app.get("/api/tags")
-@app.get("/api/shared-links")
-@app.get("/api/search/explore")
-@app.get("/api/search/suggestions")
-@app.get("/api/search/person")
-@app.post("/api/search/random")
-def empty_list():
-    return jsonify([])
-
-
-@app.get("/api/map/markers")
-def map_markers():
-    """PH126: the phone app's map (it was always empty): every shown photo with GPS, optionally a date range and favorites."""
-    sql, par = (f"SELECT g.asset_id id, g.lat, g.lon, g.city, g.region, g.cc FROM geo g JOIN assets a ON a.id = g.asset_id "
-                f"WHERE g.lat IS NOT NULL AND {NOT_LIVE_VIDEO}"), []
-    for k, op in (("fileCreatedAfter", ">="), ("fileCreatedBefore", "<=")):
-        if request.args.get(k):
-            sql += f" AND a.taken {op} ?"
-            par.append(request.args[k])
-    if request.args.get("isFavorite") == "true":
-        favs = sorted(fav_paths())
-        sql += " AND a.path IN (%s)" % ",".join("?" * len(favs)) if favs else " AND 0"
-        par += favs
-    return jsonify([dict(id=r["id"], lat=r["lat"], lon=r["lon"], city=r["city"], state=r["region"] or None,
-                         country=r["cc"]) for r in db().execute(sql, par)])
-
-
-@app.get("/api/search/cities")
-def search_cities():
-    """PH126: one photo per city (the newest), as the phone's Places row shows them."""
-    ctx = dto_ctx()
-    rows = db().execute(f"SELECT a.*, MAX(a.taken) mt FROM geo g JOIN assets a ON a.id = g.asset_id WHERE g.city IS NOT NULL "
-                        f"AND {NOT_LIVE_VIDEO} GROUP BY g.city, g.cc ORDER BY g.city").fetchall()
-    return jsonify([asset_dto(a, ctx=ctx) for a in rows])
-
-
-@app.get("/api/search/places")
-def search_places():
-    """PH126: cities of the library whose name contains ?name= (the phone's place search)."""
-    q = (request.args.get("name") or "").strip()
-    if not q:
-        return jsonify([])
-    rows = db().execute("SELECT city, MAX(region) region, AVG(lat) lat, AVG(lon) lon FROM geo WHERE city IS NOT NULL "
-                        "AND lat IS NOT NULL AND city LIKE ? ESCAPE '\\' GROUP BY city, cc ORDER BY city LIMIT 50",
-                        ("%" + _like(q) + "%",)).fetchall()
-    return jsonify([dict(name=r["city"], admin1name=r["region"] or "", admin2name="", latitude=r["lat"], longitude=r["lon"]) for r in rows])
-
-
 def _like(v):
     """A LIKE pattern part that matches v literally (PH126: % and _ are not wildcards)."""
     return str(v).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -4562,41 +3165,6 @@ def _session_dto(r):
     return dict(id=r["id"], createdAt=iso(r["first"]), updatedAt=iso(r["used"]), current=r["hash"] == _tok_hash(),
                 deviceOS="", deviceType=(r["agent"] or "")[:80], expiresAt=iso(r["used"] + TOKEN_DAYS * 86400),
                 isPendingSyncReset=False, appVersion=None)
-
-
-@app.get("/api/sessions")
-def sessions():
-    """Every login that is still valid (Immich's /sessions shape)."""
-    rows = db().execute("SELECT s.* FROM sessions s JOIN tokens t ON t.hash=s.hash ORDER BY s.used DESC").fetchall()
-    return jsonify([_session_dto(r) for r in rows])
-
-
-@app.delete("/api/sessions/<sid>")
-def session_revoke(sid):
-    r = db().execute("SELECT hash FROM sessions WHERE id=?", (sid,)).fetchone() or abort(404)
-    db().execute("DELETE FROM tokens WHERE hash=?", (r["hash"],))
-    db().execute("DELETE FROM sessions WHERE hash=?", (r["hash"],))
-    db().commit()
-    _unlocked.pop(r["hash"], None)
-    return "", 204
-
-
-@app.delete("/api/sessions")
-def sessions_revoke_others():
-    """Sign out every other device; this one stays signed in."""
-    me_ = _tok_hash()
-    for r in db().execute("SELECT hash FROM tokens WHERE hash != ?", (me_,)).fetchall():
-        _unlocked.pop(r["hash"], None)
-    db().execute("DELETE FROM tokens WHERE hash != ?", (me_,))
-    db().execute("DELETE FROM sessions WHERE hash != ?", (me_,))
-    db().commit()
-    return "", 204
-
-
-@app.get("/api/users/me/license")
-@app.get("/api/server/license")
-def no_license():
-    return err("Not found", 404, "Not Found")
 
 
 def _search_page(items, total):
@@ -4705,110 +3273,12 @@ def _shown_ids(want):
     return [i for i in want if i in ok]
 
 
-@app.get("/ui/search/status")
-def ui_search_status():
-    d = db()
-    return jsonify(enabled=clipmod.available() and cfg("PHOTOS_CLIP", "1") != "0",
-                   photos=d.execute(f"SELECT COUNT(*) FROM assets WHERE {LIVE_CLIP}").fetchone()[0],
-                   scanned=d.execute("SELECT COUNT(*) FROM clip WHERE asset_id IN (SELECT id FROM assets)").fetchone()[0])
-
-
 MAX_PAGE = 10 ** 9  # PH114: a page past the end is empty; a bigger one overflowed SQLite's OFFSET (a 500)
-
-
-@app.post("/api/search/smart")
-def search_smart():
-    b = request.get_json(silent=True) or {}
-    try:
-        size = min(max(int(b.get("size") or 100), 1), 250)
-        page = min(max(int(b.get("page") or 1), 1), MAX_PAGE)
-    except (TypeError, ValueError, OverflowError):  # PH114: JSON 1e999 is inf
-        return err("size and page must be numbers", 400, "Bad Request")
-    ids = smart_ids(str(b.get("query") or ""))
-    part = ids[(page - 1) * size:page * size]
-    rows = {r["id"]: r for r in db().execute(f"SELECT * FROM assets WHERE id IN ({','.join('?' * len(part))})", part)} if part else {}
-    ctx = dto_ctx()
-    out = _search_page([asset_dto(rows[i], ctx=ctx) for i in part if i in rows], len(ids))
-    out["assets"]["nextPage"] = str(page + 1) if page * size < len(ids) else None
-    return jsonify(out)
-
-
-@app.post("/api/search/metadata")
-def search_metadata():
-    """File name, type, favorite, taken range, city and people filters; hidden photos never match."""
-    b = request.get_json(silent=True) or {}
-    sql, par = f"SELECT * FROM assets WHERE {NOT_LIVE_VIDEO}", []
-    if b.get("originalFileName"):
-        sql += " AND name LIKE ? ESCAPE '\\'"
-        par.append("%" + _like(b["originalFileName"]) + "%")  # PH126: "IMG_1" no longer matches "IMGX1"
-    if b.get("type") in ("IMAGE", "VIDEO"):
-        sql += " AND kind=?"
-        par.append(b["type"])
-    if b.get("takenAfter"):
-        sql += " AND taken>=?"
-        par.append(str(b["takenAfter"]))
-    if b.get("takenBefore"):
-        sql += " AND taken<=?"
-        par.append(str(b["takenBefore"]))
-    if b.get("city"):
-        sql += " AND id IN (SELECT asset_id FROM geo WHERE city=?)"
-        par.append(str(b["city"]))
-    ids = b.get("personIds") or []
-    ids = [p for p in ids if isinstance(p, str)] if isinstance(ids, list) else []  # PH109: a number was a 500
-    if ids:
-        ids = list(dict.fromkeys(ids))  # PH126: photos with ALL the chosen people, as Immich does (it was any of them)
-        sql += (" AND id IN (SELECT asset_id FROM faces WHERE person_id IN (%s) GROUP BY asset_id HAVING COUNT(DISTINCT person_id) = %d)"
-                % (",".join("?" * len(ids)), len(ids)))
-        par += ids
-    if b.get("isFavorite") is True:
-        favs = sorted(fav_paths())
-        sql += " AND path IN (%s)" % ",".join("?" * len(favs)) if favs else " AND 0"
-        par += favs
-    try:
-        size = min(max(int(b.get("size") or 100), 1), 1000)
-        page = min(max(int(b.get("page") or 1), 1), MAX_PAGE)
-    except (TypeError, ValueError, OverflowError):  # PH114: JSON 1e999 is inf
-        return err("size and page must be numbers", 400, "Bad Request")
-    total = db().execute(sql.replace("SELECT *", "SELECT COUNT(*)", 1), par).fetchone()[0]
-    rows = db().execute(sql + f" ORDER BY taken {'ASC' if b.get('order') == 'asc' else 'DESC'}, id LIMIT ? OFFSET ?", par + [size, (page - 1) * size]).fetchall()
-    ctx = dto_ctx()
-    out = _search_page([asset_dto(a, ctx=ctx) for a in rows], total)
-    out["assets"]["nextPage"] = str(page + 1) if page * size < total else None
-    return jsonify(out)
 
 
 # ---- sign in on another device by scanning a QR code: one-time, 5 minutes ----
 QR_SECS = 300
 _qr_codes: dict = {}  # sha256(code) -> expiry
-
-
-@app.post("/ui/qr")
-def ui_qr():
-    import segno
-    b = request.get_json(silent=True) or {}
-    origin = str(b.get("origin", "")).rstrip("/")
-    if origin.split("://", 1)[-1] != request.host:  # the QR may only point back at this server
-        return err("Bad origin", 400, "Bad Request")
-    now = time.time()
-    for k in [k for k, t in _qr_codes.items() if t < now]:
-        del _qr_codes[k]
-    code = secrets.token_urlsafe(24)
-    _qr_codes[hashlib.sha256(code.encode()).hexdigest()] = now + QR_SECS
-    url = f"{origin}/#/qr/{code}"
-    return jsonify(url=url, server=origin, expiresIn=QR_SECS, svg=segno.make(url, error="m").svg_inline(scale=6, border=2, dark="#000", light="#fff"))
-
-
-@app.post("/api/auth/qr-login")
-def qr_login():
-    ip, now = client_ip(), time.time()
-    if not _limited(_fails, ip, now):
-        return err("Too many failed logins", 429, "Too Many Requests")
-    h = hashlib.sha256(str((request.get_json(silent=True) or {}).get("code", "")).encode()).hexdigest()
-    if _qr_codes.pop(h, 0) < now:  # unknown, used or expired: a code works once
-        authlog("qr")
-        return err("This QR code is no longer valid", 401, "Unauthorized")
-    _release(_fails, ip, now)
-    return login_response(new_token())
 
 
 def start_background():
@@ -4820,3 +3290,11 @@ def start_background():
             f()
         except Exception:
             app.logger.exception("starting %s failed", f.__name__)
+
+
+# PH133: the routes live in routes/, one blueprint per area; they reach this module's state as `server`
+sys.modules.setdefault("server", sys.modules[__name__])
+from routes import BLUEPRINTS  # noqa: E402 - needs everything above
+
+for _bp in BLUEPRINTS:
+    app.register_blueprint(_bp)

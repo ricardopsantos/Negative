@@ -9,6 +9,9 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
+TEST_PIN = "12341234"  # the PIN the `auth` fixture sets
+
+
 @pytest.fixture
 def lib(tmp_path):
     root = tmp_path / "lib"
@@ -48,7 +51,9 @@ def client(tmp_path, lib, monkeypatch):
 @pytest.fixture
 def auth(client):
     r = client.post("/api/auth/login", json={"email": "owner@example.com", "password": "s3cret"})
-    return {"Authorization": "Bearer " + r.get_json()["accessToken"]}
+    h = {"Authorization": "Bearer " + r.get_json()["accessToken"]}
+    assert client.post("/api/auth/pin-code", json={"pinCode": TEST_PIN}, headers=h).status_code == 204  # PH131: no default PIN
+    return h
 
 
 def album_assets(client, auth, album_id=None):

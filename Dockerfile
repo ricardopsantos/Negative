@@ -25,6 +25,7 @@ RUN cd /app/models \
 COPY server.py convert.py faces.py places.py clip.py thumbhash.py index.html app.js sw.js favicon.png icon-192.png icon-512.png gunicorn.conf.py logfilter.py ./
 # PH77: the map's Leaflet + world outline, served locally (vendor/README.txt)
 COPY vendor/ vendor/
+COPY routes/ routes/
 # the Immich OpenAPI spec (AGPL, so downloaded, not shipped): /api/users/me/preferences builds its answer from it (PH1).
 # Same URL and sha256 as tools/fetch_immich_spec.py (tests/test_spec_pin.py)
 RUN mkdir -p /app/docs && cd /app/docs \

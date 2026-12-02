@@ -52,7 +52,7 @@ Negative finds and groups faces offline (OpenCV YuNet + SFace, on the CPU). Name
 
 ## Hidden photos
 
-Hidden photos live in their own album behind a PIN, which you enter on a number pad. The timeline, search, memories, places and the phone sync all leave them out.
+Hidden photos live in their own album behind a PIN, which you enter on a number pad. There is no default PIN: you set one before the album opens. The timeline, search, memories, places and the phone sync all leave them out.
 
 ![PIN pad of the Hidden album](screenshots/hidden-pin.png)
 

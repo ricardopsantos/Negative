@@ -8,7 +8,19 @@ document.addEventListener("error", e => {
   t.replaceWith(Object.assign(document.createElement("div"), vid ? {className: "vid", innerHTML: "&#9654;"} : {className: "broken", innerHTML: "<b>&#9888;</b>Cannot show this photo"}));
 }, true);
 const $ = id => document.getElementById(id);
+/* PH129: timeline answers are kept in memory, so going back to a view (or scrolling back) asks the server nothing.
+   Any write and any library change (a scan, a new file) empties it; nothing is older than TL_TTL. */
+const tlCache = new Map(), TL_TTL = 120000;
+const tlClear = () => tlCache.clear();
 const api = async (url, opt = {}) => {
+  const tl = !opt.method && url.startsWith("/api/timeline/");
+  if (!tl && opt.method && opt.method !== "GET") tlClear();
+  if (tl) { const c = tlCache.get(url); if (c && Date.now() - c.t < TL_TTL) return c.v; }
+  const v = await apiFetch(url, opt);
+  if (tl) { if (tlCache.size > 400) tlCache.delete(tlCache.keys().next().value); tlCache.set(url, {t: Date.now(), v}); }
+  return v;
+};
+const apiFetch = async (url, opt = {}) => {
   const r = await fetch(url, {credentials: "same-origin", ...opt, headers: {"Content-Type": "application/json", ...(opt.headers || {})}});
   if (r.status === 401 && !url.includes("/auth/login")) { showLogin(); throw new Error("401"); }
   if (!r.ok && r.status !== 204) { let m = r.statusText; try { m = (await r.json()).message || m; } catch (e) {} const x = new Error(m); x.status = r.status; throw x; }
@@ -78,11 +90,15 @@ async function logout() { await post("/api/auth/logout").catch(() => {}); locati
 
 /* routing */
 function go(r) { location.hash = "#/" + r; }
+/* PH128: an open photo is in the address ("#/<view>?p=<asset id>"), so every file has a link to bookmark or share */
+const splitHash = () => { const h = location.hash.slice(2), j = h.indexOf("?p="); return j < 0 ? [h, ""] : [h.slice(0, j), decodeURIComponent(h.slice(j + 3))]; };
+const photoHash = id => history.replaceState(null, "", "#/" + route + (id ? "?p=" + encodeURIComponent(id) : ""));
 window.addEventListener("hashchange", () => {
-  const r = location.hash.slice(2) || "all";
+  const [r0, pid] = splitHash(), r = r0 || "all";
+  if (r === route && pid) { if (!pos || pos.id !== pid) openById(pid); return; }
   if (r.startsWith("shared/")) return sharedDone(r);
   if (r !== route) clearSel();  // a selection never follows you into another view (Delete would hit photos you cannot see)
-  route = r; render();
+  route = r; render().then(() => pid && openById(pid));
 });
 
 async function start() {
@@ -90,10 +106,10 @@ async function start() {
   try { const f = await api("/api/server/features"); FEAT = {faces: !!f.facialRecognition, search: !!f.smartSearch}; } catch (e) { /* keep both on */ }
   $("searchf").hidden = !FEAT.search; $("vtag").hidden = !FEAT.faces;
   await loadAlbums(); watchScan(); lockTick();
-  const h = location.hash.slice(2);
+  const [h, pid] = splitHash();
   if (h.startsWith("shared/")) return sharedDone(h);
   route = h || localStorage.photos_route || "all";
-  render();
+  render().then(() => pid && openById(pid));
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});  // PH87: installable, share target
 }
 /* PH87: back from the phone's share sheet */
@@ -247,12 +263,12 @@ async function renderMain() {
   if (fmtSel) q.set("format", fmtSel);
   const sort = curSort();
   q.set("sort", sort); q.set("order", route === "recent" ? "desc" : sortDir);
-  const b = await api("/api/timeline/buckets?" + q);
+  const b = await api("/api/timeline/buckets?" + q + "&split=1");  // PH127: big months come in parts of 500
   if (stale()) return;
   months = b.map(x => ({key: x.timeBucket, count: x.count, ratioSum: x.ratio, label: x.label, loaded: false, q: q.toString()}));
   const n = b.reduce((s, x) => s + x.count, 0);
   const where = route.startsWith("album/") ? " in this album" + (isUploadAlbum() ? ": drop photos here to upload them" : "") : favMode ? " in favorites"
-    : route === "hidden" ? " hidden" + (hiddenDefaultPin ? " (still the default PIN: change it in Tools)" : "") : route.startsWith("person/") ? " of this person"
+    : route === "hidden" ? " hidden" : route.startsWith("person/") ? " of this person"
     : /^(place|spot)\//.test(route) ? " here" : /^(memory|month)\//.test(route) ? " then" : route.startsWith("search/") ? " match" : "";
   const sortTxt = sort === "match" ? "best matches first" : "sorted by " + SORT_LABELS[sort].toLowerCase() + (route === "recent" ? "" : sortDir === "asc" ? " (ascending)" : " (descending)");
   setStatus(n.toLocaleString() + " items" + where + ", " + sortTxt);
@@ -262,14 +278,14 @@ async function renderMain() {
   months.forEach((m, i) => {
     const grp = railLabel(m) || m.key.startsWith("page:"), start = m.key.startsWith("page:") ? +m.key.slice(5) * 500 + 1 : 0;
     const y = grp ? "" : m.key.slice(0, 4), mi = grp ? 0 : +m.key.slice(5, 7) - 1;
-    const pageNo = +(m.key.split(":").pop() || 0);
-    const head = m.key.startsWith("page:") ? start.toLocaleString() + " - " + (start + m.count - 1).toLocaleString() : grp ? esc(m.label) + (pageNo ? ` (part ${pageNo + 1})` : "") : MONTHS[mi] + " " + y;
+    const pageNo = grp ? +(m.key.split(":").pop() || 0) : +(m.key.split("#")[1] || 0);
+    const head = m.key.startsWith("page:") ? start.toLocaleString() + " - " + (start + m.count - 1).toLocaleString() : grp ? esc(m.label) + (pageNo ? ` (part ${pageNo + 1})` : "") : MONTHS[mi] + " " + y + (pageNo ? ` (part ${pageNo + 1})` : "");
     const sec = document.createElement("section"); sec.className = "month"; sec.id = "m" + i; sec.dataset.i = i;
     sec.innerHTML = `<h3>${head} <span style="font-weight:400">(${m.count.toLocaleString()})</span></h3><div class="tiles" role="grid" aria-label="${head}"></div>`;
     $("grid").appendChild(sec);
     const a = document.createElement("a");
     if (grp) { if (pageNo) return; a.textContent = m.key.startsWith("page:") ? start.toLocaleString() : (m.label || "").slice(0, 8); a.className = "y"; }
-    else { a.textContent = y !== lastY ? y : MONTHS[mi].slice(0, 3); if (y !== lastY) a.className = "y"; lastY = y; }
+    else { if (pageNo) return; a.textContent = y !== lastY ? y : MONTHS[mi].slice(0, 3); if (y !== lastY) a.className = "y"; lastY = y; }
     a.dataset.i = i; a.dataset.tip = grp ? (m.label || head) : MONTHS[mi] + " " + y;
     a.onclick = () => $("m" + i).scrollIntoView(); $("rail").appendChild(a);
   });
@@ -286,7 +302,11 @@ function paintStatus() {
   if (scanInfo && scanInfo.watching && scanInfo.watching.on) x += ", new files show within seconds";
   $("status").textContent = statusBase + x;
 }
-async function refreshScanInfo() { scanInfo = await api("/ui/scan/info").catch(() => null); paintStatus(); }
+async function refreshScanInfo() {
+  const prev = scanInfo && scanInfo.lastScan;
+  scanInfo = await api("/ui/scan/info").catch(() => null); paintStatus();
+  if (scanInfo && prev !== scanInfo.lastScan) tlClear();  // PH129
+}
 setInterval(refreshScanInfo, 60000);
 /* PH118: justified rows (each photo at its own shape, rows filled edge to edge) or squares. A month that has not loaded
    yet reserves the height it will take, from its count and the sum of its photos' shapes, so the scroll bar and the
@@ -382,14 +402,29 @@ async function fillMonth(i, m) {
   m.names = c.fileName || c.id.map(() => ""); m.dates = c.fileCreatedAt || []; m.ratio = c.ratio || c.id.map(() => 1); m.th = c.thumbhash || [];
   const box = document.querySelector(`#m${i} .tiles`); box.style.minHeight = "";
   box.innerHTML = c.id.map((id, k) => `<button class="tile${picked.has(id) ? " sel" : ""}" data-i="${i}" data-k="${k}" data-id="${id}" data-video="${c.isImage[k] ? 0 : 1}" role="gridcell" aria-label="${esc((c.isImage[k] ? "Photo " : "Video ") + (m.names[k] || "") + ", " + fmtDay(m.dates[k]))}${c.isFavorite[k] ? ", favorite" : ""}"><img loading="lazy" decoding="async" src="/api/assets/${id}/thumbnail?v=${m.rot[k]}.${m.ver[k]}" alt="">${c.isImage[k] ? (m.live[k] ? '<span class="badge" title="Live Photo">LIVE</span>' : "") : '<span class="badge">&#9654;</span>'}${c.isFavorite[k] ? '<span class="star">&#9733;</span>' : ""}</button>`).join("");
-  [...box.children].forEach((t, k) => {  // PH117: the blur shows until the thumbnail paints over it
-    const img = t.querySelector("img");
-    if (!m.th[k] || (img && img.complete && img.naturalWidth)) return;  // PH124: already painted from the cache: no decode
-    const u = thumbHashURL(m.th[k]); if (!u) return;
-    t.style.backgroundImage = `url(${u})`;
-    if (img) img.addEventListener("load", () => { t.style.backgroundImage = ""; }, {once: true});
-  });
   layoutMonth(i);
+  blurLater(box, m);
+}
+/* PH129: ThumbHash previews are decoded a few at a time between frames, nearest the screen first, and only for tiles
+   still without their thumbnail: 500 canvas decodes at once froze the page for seconds on every 500-photo part */
+function blurLater(box, m) {
+  const todo = [...box.children].map((t, k) => [t, k]).filter(([t, k]) => m.th[k]);
+  const view = $("main").getBoundingClientRect();
+  const dist = t => { const r = t.getBoundingClientRect(); return r.bottom < view.top ? view.top - r.bottom : r.top > view.bottom ? r.top - view.bottom : 0; };
+  todo.sort((a, b) => dist(a[0]) - dist(b[0]));
+  const idle = window.requestIdleCallback || (f => setTimeout(() => f({timeRemaining: () => 8}), 16));
+  const step = dl => {
+    while (todo.length && dl.timeRemaining() > 2) {
+      const [t, k] = todo.shift(); if (!t.isConnected) continue;
+      const img = t.querySelector("img");
+      if (img && img.complete && img.naturalWidth) continue;  // PH124: already painted: no decode
+      const u = thumbHashURL(m.th[k]); if (!u) continue;
+      t.style.backgroundImage = `url(${u})`;
+      if (img) img.addEventListener("load", () => { t.style.backgroundImage = ""; }, {once: true});
+    }
+    if (todo.length) idle(step);
+  };
+  idle(step);
 }
 /* right-click (or long press on a phone, PH86) a thumbnail: the same actions as the viewer, without opening it */
 let ctxEl = null;
@@ -582,7 +617,7 @@ function viewerImg() {
 }
 function photoOpen() { return !!(pos && pos.a && ($("viewer").open || pos.ctx)); }  // the open photo, or the one last right-clicked
 async function openViewer(i, k) {
-  const p = await at(i, k); if (!p) return; pos = p; endTag();
+  const p = await at(i, k); if (!p) return; pos = p; endTag(); photoHash(p.id);
   const id = p.id, m = months[p.i];
   viewerImg();
   const a = await api("/api/assets/" + id).catch(() => null);
@@ -596,6 +631,24 @@ async function openViewer(i, k) {
   if (!$("viewer").open) $("viewer").showModal();
   if (slides) slideArm();
   const nx = await at(p.i, p.k + 1); if (nx && months[nx.i].img[nx.k]) new Image().src = `/api/assets/${nx.id}/thumbnail?size=preview&v=${months[nx.i].rot[nx.k]}.${months[nx.i].ver[nx.k]}`;
+}
+/* PH128: open a photo from its link: the month of its date (every part of it), then the rest of the view */
+async function openById(id) {
+  const a = await api("/api/assets/" + encodeURIComponent(id)).catch(() => null);
+  if (!a) { photoHash(""); return tell("That photo is not in the library (any more)."); }
+  const ym = (a.fileCreatedAt || "").slice(0, 7), order = months.map((m, i) => i);
+  order.sort((x, y) => (months[y].key.startsWith(ym) ? 1 : 0) - (months[x].key.startsWith(ym) ? 1 : 0));
+  for (const i of order) {
+    await loadMonth(i);
+    const k = months[i] && months[i].ids ? months[i].ids.indexOf(id) : -1;
+    if (k >= 0) { $("m" + i).scrollIntoView(); return openViewer(i, k); }
+    if (!months[i].key.startsWith(ym) && order.indexOf(i) > 40) break;  // not near its date: stop, do not load the whole library
+  }
+  photoHash(""); tell("That photo is not in this view.");
+}
+function copyLink() {
+  const u = location.href;
+  (navigator.clipboard ? navigator.clipboard.writeText(u) : Promise.reject()).then(() => tell("Link copied: " + u), () => askText("Link to this photo:", u, {title: "Copy link", ok: "Close"}));
 }
 /* Play the original first (HEVC included: Safari and most Chrome builds play it). Only if this browser cannot decode
    it, ask the server for an H.264 copy, made in the background, and poll until it is ready. */
@@ -691,7 +744,7 @@ async function step(d) { if (!pos) return; const p = await at(pos.i, pos.k + d);
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("vclose").onclick = () => { stopSlides(); pplFor = null; $("viewer").close(); $("stage").innerHTML = ""; };
-$("viewer").addEventListener("close", () => { stopSlides(); $("stage").innerHTML = ""; if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); });
+$("viewer").addEventListener("close", () => { photoHash(""); stopSlides(); $("stage").innerHTML = ""; if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); });
 document.addEventListener("keydown", e => {
   if (!$("viewer").open || document.querySelector("dialog[open]:not(#viewer)") || e.target.closest("input,select,textarea") || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "ArrowLeft") $("prev").click(); if (e.key === "ArrowRight") $("next").click();
@@ -755,6 +808,9 @@ $("vfav").onclick = async () => {
   const t = document.querySelector(`.tile[data-i="${i}"][data-k="${k}"]`); if (t) { const s = t.querySelector(".star"); if (on && !s) t.insertAdjacentHTML("beforeend", '<span class="star">&#9733;</span>'); if (!on && s) s.remove(); }
   loadAlbums();
 };
+$("vlink").onclick = copyLink;
+/* PH130: the photo starts below the top bar, however many lines the file name takes */
+new ResizeObserver(([e]) => $("viewer").style.setProperty("--vtop-h", Math.ceil(e.target.getBoundingClientRect().height) + "px")).observe(document.querySelector("#viewer .vtop"));  // PH128: the link icon in the viewer bar
 $("vinfo").onclick = async () => {
   if (!pos) return;
   $("infoBody").innerHTML = '<div class="path">Reading...</div>'; $("info").showModal();
@@ -796,14 +852,16 @@ async function useAsCover() {
 }
 
 /* hidden photos and the upload album: PIN (PH78: the dialog says which album asks; forgot PIN = the password) */
-let hiddenDefaultPin = false, lockLeft = 0;
+let lockLeft = 0;
 async function ensureUnlocked(what = "Hidden photos") {
   const st = await api("/api/auth/status").catch(() => ({}));
-  hiddenDefaultPin = !!st.pinIsDefault;
   if (st.isElevated) { lockShow(st.secondsLeft); return true; }
   $("pinTitle").textContent = what; $("pinWhy").textContent = `${what} open${what.endsWith("s") ? "" : "s"} with the PIN, for 15 idle minutes.`;
-  $("pinForm").hidden = false; $("pinResetForm").hidden = true;
-  $("pinIn").value = ""; $("pinErr").textContent = ""; pinPaint(); $("pinDlg").showModal(); $("pinPad").querySelector("button").focus();
+  const first = st.pinCode === false;  // PH131: no PIN yet: set one (proved with the account password) before anything opens
+  $("pinForm").hidden = first; $("pinResetForm").hidden = !first; $("prBack").hidden = first;
+  $("prWhy").textContent = first ? `${what} need${what.endsWith("s") ? "" : "s"} a PIN. Set one with your account password.` : "Set a new PIN with your account password.";
+  $("prPw").value = $("prNew").value = ""; $("prErr").textContent = "";
+  $("pinIn").value = ""; $("pinErr").textContent = ""; pinPaint(); $("pinDlg").showModal(); (first ? $("prPw") : $("pinPad").querySelector("button")).focus();
   return new Promise(res => { pinDone = res; });
 }
 let pinDone = null;
@@ -829,14 +887,14 @@ $("pinForm").onsubmit = async e => {
   try { await post("/api/auth/session/unlock", {pinCode: $("pinIn").value}); pinFinish(true); }
   catch (x) { $("pinErr").textContent = x.message; $("pinIn").value = ""; pinPaint(); }
 };
-$("pinForgot").onclick = () => { $("pinForm").hidden = true; $("pinResetForm").hidden = false; $("prPw").value = $("prNew").value = ""; $("prErr").textContent = ""; $("prPw").focus(); };
+$("pinForgot").onclick = () => { $("prTitle").textContent = "Choose a new PIN"; $("prBack").hidden = false; $("pinForm").hidden = true; $("pinResetForm").hidden = false; $("prPw").value = $("prNew").value = ""; $("prErr").textContent = ""; $("prPw").focus(); };
 $("prBack").onclick = () => { $("pinResetForm").hidden = true; $("pinForm").hidden = false; };
 $("pinResetForm").onsubmit = async e => {
   e.preventDefault();
   try {
     await put("/api/auth/pin-code", {password: $("prPw").value, newPinCode: $("prNew").value});
     await post("/api/auth/session/unlock", {pinCode: $("prNew").value});
-    $("prPw").value = ""; hiddenDefaultPin = false; pinFinish(true); toast("New PIN set");
+    $("prPw").value = ""; pinFinish(true); toast("New PIN set");
   } catch (x) { $("prErr").textContent = x.message; }
 };
 /* PH78: while Hidden or the upload album is open the header shows the minutes left and a Lock button */
@@ -855,12 +913,15 @@ function lockShow(secs) {
   lockTimer = setTimeout(lockTick, Math.min(60000, lockLeft * 1000 + 500));
 }
 async function lockHidden() { await post("/api/auth/session/lock").catch(() => {}); lockShow(0); if (route === "hidden" || isUploadAlbum()) { closeViewer(); go("all"); } }
-function changePin() { $("pcCur").value = $("pcNew").value = $("pcNew2").value = ""; $("pcErr").textContent = ""; $("pinChg").showModal(); }
+async function changePin() {
+  if ((await api("/api/auth/status").catch(() => ({}))).pinCode === false) return void ensureUnlocked();  // PH131: nothing to change yet: set one
+  $("pcCur").value = $("pcNew").value = $("pcNew2").value = ""; $("pcErr").textContent = ""; $("pinChg").showModal();
+}
 $("pcNo").onclick = () => $("pinChg").close();
 $("pinChgForm").onsubmit = async e => {
   e.preventDefault();
   if ($("pcNew").value !== $("pcNew2").value) { $("pcErr").textContent = "The new PINs do not match"; return; }
-  try { await put("/api/auth/pin-code", {pinCode: $("pcCur").value, newPinCode: $("pcNew").value}); $("pinChg").close(); hiddenDefaultPin = false; render(); }
+  try { await put("/api/auth/pin-code", {pinCode: $("pcCur").value, newPinCode: $("pcNew").value}); $("pinChg").close(); render(); }
   catch (x) { $("pcErr").textContent = x.message; }
 };
 async function toggleHide() {
@@ -1255,7 +1316,7 @@ function watchScan() {
     const tick = async () => {
       const j = await api("/ui/scan").catch(() => []);
       if (j.length) { setStatus("Scanning " + j.map(x => x.name + " (" + x.done.toLocaleString() + " files)").join(", ") + "..."); scanTimer = setTimeout(tick, 1500); return; }
-      scanTimer = null; await loadAlbums(); await refreshScanInfo(); render();
+      scanTimer = null; tlClear(); await loadAlbums(); await refreshScanInfo(); render();
       const w = scanWaiters; scanWaiters = []; w.forEach(f => f());
     };
     scanTimer = -1; setTimeout(tick, 300);
@@ -1381,10 +1442,11 @@ $("upfiles").onchange = e => uploadFiles(e.target.files);
 /* PH86: the timeline rail can be dragged to scrub, with a floating month label */
 (() => {
   const rail = $("rail"); let tip = null, down = false;
-  const pick = y => {
+  const pick = y => {  // PH127: the entry under the pointer; the rail scrolls, so a fraction of its box was the wrong month
     const as = [...rail.querySelectorAll("a[data-i]")]; if (!as.length) return;
-    const r = rail.getBoundingClientRect(), f = Math.min(1, Math.max(0, (y - r.top) / r.height));
-    const a = as[Math.min(as.length - 1, Math.floor(f * as.length))];
+    const r = rail.getBoundingClientRect(), cy = Math.max(r.top, Math.min(y, r.bottom - 1));
+    if (rail.scrollHeight > rail.clientHeight) { if (y < r.top + 16) rail.scrollTop -= 24; else if (y > r.bottom - 16) rail.scrollTop += 24; }
+    const a = as.reduce((b, e) => { const q = e.getBoundingClientRect(), d = cy < q.top ? q.top - cy : cy > q.bottom ? cy - q.bottom : 0; return d < b.d ? {e, d} : b; }, {e: as[0], d: Infinity}).e;
     const sec = $("m" + a.dataset.i); if (sec) sec.scrollIntoView();
     if (!tip) { tip = document.createElement("div"); tip.className = "railtip"; document.body.append(tip); }
     tip.textContent = a.dataset.tip; tip.style.top = Math.max(r.top, Math.min(y - 14, r.bottom - 28)) + "px";
@@ -1404,6 +1466,7 @@ const MENUS = () => [
     {l: "Add folder...", run: openPicker},
     {l: "Upload photos...", run: () => $("upfiles").click()},
     {l: "Download", k: "", run: download, on: photoOpen},
+    {l: "Copy link to this photo", run: copyLink, on: photoOpen},
     {l: "Delete...", run: () => $("vdel").click(), on: photoOpen},
     {l: "Sign in on another device (QR)...", run: showQr},
     "-", {l: "Sign out", run: logout}]],
@@ -1441,7 +1504,7 @@ const VIEWER_EXTRA = () => [["Photo", [
   {l: "Info", run: () => $("vinfo").click()}, ...(FEAT.faces ? [{l: "Tag person...", run: startTag, on: () => photoOpen() && !!months[pos.i].img[pos.k]}] : []),
   {l: "Rotate left", run: () => rotate("left"), on: () => photoOpen() && months[pos.i].img[pos.k]}, {l: "Rotate right", run: () => rotate("right"), on: () => photoOpen() && months[pos.i].img[pos.k]},
   {l: fullSize ? "Fit to screen" : "Full size", run: () => setFit(!fullSize), on: () => photoOpen() && months[pos.i].img[pos.k]},
-  {l: "Download", run: download}, {l: route === "hidden" ? "Unhide" : "Hide", run: toggleHide}, {l: "Convert...", run: () => $("vconv").click()},
+  {l: "Download", run: download}, {l: "Copy link", run: copyLink}, {l: route === "hidden" ? "Unhide" : "Hide", run: toggleHide}, {l: "Convert...", run: () => $("vconv").click()},
   {l: "Use as album cover", run: useAsCover, on: () => route.startsWith("album/")}, {l: slides ? "Stop slideshow" : "Slideshow from here", run: () => slides ? stopSlides() : startSlides()}]]];
 function mountMenubar(el, mode = "bar") {
   el.innerHTML = ""; const tops = [];

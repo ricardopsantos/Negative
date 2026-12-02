@@ -1,6 +1,7 @@
 # Endpoints to mimic (from docs/immich-openapi-v3.3.6.json)
 
 Clean-room: shapes come from the public OpenAPI spec only; no Immich code is copied (AGPL).
+Check a newer spec with `python3 tools/spec_drift.py <version>` (PH132).
 Order = build order. "stub" = answers with a valid empty/neutral shape. Real app traffic must be logged to confirm this list (step 2).
 
 1. **Handshake:** GET /server/ping, /server/version, /server/about, /server/features, /server/config, /server/media-types, /server/version-check, /server/storage (stub), /public/config, /config.
